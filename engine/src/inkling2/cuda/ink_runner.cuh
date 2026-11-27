@@ -5132,6 +5132,7 @@ struct InkCudaRunner {
                 // warp walk and the merge are the same; only the count differed: 8 for M > 1 against 16 / 32 for M == 1)
                 const int n_sp = (M == 1 || mode == 2) ? (is_swa ? 16 : kInkAttnMaxSplits) : kInkAttnSplits;
                 int n_sp_m = n_sp;   // what the merge reads (the rtx3090 kernel may use more)
+                bool merge128 = false;   // the rtx3090 kernel's partials: merged by rtx3090::k_ink_attn_merge128
                 dim3 gsp(kInkKVHeads, n_sp, M);
                 // fast only (STRATA_INK_SM120_TC_ATTN): tensor-core split-K for the global visits; falls back to the old kernels for K8V8 / K8V4 KV, SWA visits and prefill chunks
                 bool tc_done = false;
@@ -5153,6 +5154,7 @@ struct InkCudaRunner {
                     // int8-K KV in VRAM: one key per thread instead of one per warp (ink_rtx3090_attn.cuh), same partials for the merge below
                     // one row of a global visit: 128 splits (measured 2.2x the old kernel at 120K keys, 1.8x with its 32)
                     if (M == 1 && !is_swa && attn_sp_cap >= 128) n_sp_m = 128;
+                    merge128 = !want_wo_h2;
                     rtx3090::launch_attn_decode(st, d_q, d_rel_table, d_sinks, kv_desc[visit], slot0, d_pos, d_attn_pm, d_attn_pl, d_attn_po, M, n_sp_m);
                 } else {
                     // opt-in (STRATA_INK_VERIFY_SHARED_KV, off by default; LCTX, f-lctx 1cb531beb): a global-visit verify step reads each KV cell once for a group of rows; bit-identical partials
@@ -5174,6 +5176,8 @@ struct InkCudaRunner {
                         d_attn_pm, d_attn_pl, d_attn_po, d_gate_attn, d_attn_out,
                         reinterpret_cast<__half2*>(d_x_bf16), M, n_sp_m);
                     wo_h2_ready = true;
+                } else if (merge128) {
+                    rtx3090::k_ink_attn_merge128<<<gr, 128, 0, st>>>(d_attn_pm, d_attn_pl, d_attn_po, d_gate_attn, d_attn_out, M, n_sp_m);
                 } else {
                     k_ink_flash_gqa_merge<<<gr, 128, 0, st>>>(d_attn_pm, d_attn_pl, d_attn_po, d_gate_attn, d_attn_out, M, n_sp_m);
                 }

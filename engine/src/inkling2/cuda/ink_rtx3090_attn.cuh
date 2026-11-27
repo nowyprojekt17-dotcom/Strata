@@ -237,6 +237,42 @@ __global__ void __launch_bounds__(kAttnTile) k_ink_attn_decode_k8(
     }
 }
 
+// merge of up to 128 splits (k_ink_flash_gqa_merge walks the splits one by one twice: 6.7 us a call at 128 splits). Thread s weighs split s, then
+// thread d adds the 128 partial outputs of channel d with independent loads. Grid (24 heads, M), 128 threads.
+__global__ void __launch_bounds__(128) k_ink_attn_merge128(const float* __restrict__ part_m, const float* __restrict__ part_l, const float* __restrict__ part_o,
+                                                           const float* __restrict__ gate_attn, float* __restrict__ out, int M, int n_splits) {
+    constexpr int D = kInkHeadDim;
+    const int h = blockIdx.x, m = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if (h >= kInkHeads || m >= M) return;
+    __shared__ float s_w[128];
+    __shared__ float s_r[4];
+    const size_t base = ((size_t)m * kInkHeads + h) * n_splits;
+    const bool live = tid < n_splits && part_l[base + tid] > 0.0f;
+    const float ms = live ? part_m[base + tid] : -1e30f;
+    float v = ms;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if (lane == 0) s_r[warp] = v;
+    __syncthreads();
+    const float mg = fmaxf(fmaxf(s_r[0], s_r[1]), fmaxf(s_r[2], s_r[3]));
+    const float w = live ? __expf(ms - mg) : 0.0f;
+    float lw = live ? part_l[base + tid] * w : 0.0f;
+    s_w[tid] = w;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) lw += __shfl_xor_sync(0xffffffffu, lw, o);
+    __syncthreads();
+    if (lane == 0) s_r[warp] = lw;
+    __syncthreads();
+    const float lt = (s_r[0] + s_r[1]) + (s_r[2] + s_r[3]);
+    float acc = 0.0f;
+#pragma unroll 8
+    for (int sp = 0; sp < n_splits; ++sp) acc = fmaf(part_o[(base + sp) * D + tid], s_w[sp], acc);
+    float val = acc / lt;
+    const size_t ob = ((size_t)m * kInkHeads + h) * D + tid;
+    if (gate_attn) val *= 1.0f / (1.0f + __expf(-gate_attn[ob]));
+    out[ob] = val;
+}
+
 inline void launch_attn_decode(cudaStream_t st, const float* q, const float* rel_table, const float* sinks, const InkKvVisitDesc& kv,
                                int slot0, const int32_t* q_pos, float* pm, float* pl, float* po, int M, int n_splits) {
     const dim3 grid(kInkKVHeads, n_splits, M);

@@ -58,6 +58,9 @@ Checks: `ink_rtx3090_attn_test` (324 cases, M 1-4, global and SWA, K8V4 and K8V8
 old kernel within 2.7e-4 of the output's RMS; a greedy 80-token continuation matches the old kernel for 23 tokens
 and then takes another near-tie word. Switch: `STRATA_INK_3090_ATTN=0` keeps the old kernel (default on for sm_86).
 
+Its partials are merged by `rtx3090::k_ink_attn_merge128` (thread s weighs split s, then thread d adds the 128
+partial outputs with independent loads): 154 us a token at 4K context against 322 us for `k_ink_flash_gqa_merge`.
+
 ## One-token kernels for the Q4_K / Q5_0 / Q8_0 experts
 
 `rtx3090::k_ink_moe_gu_q4k_dec` and `k_ink_moe_dn_q5q8_dec<6 / 8>` (`ink_rtx3090_moe_dec.cuh`) replace

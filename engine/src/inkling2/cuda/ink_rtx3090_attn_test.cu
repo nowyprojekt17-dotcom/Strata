@@ -51,7 +51,8 @@ static int run_case(Bufs& b, int M, int qp0, int n_sp, uint64_t seed) {
     k_fill_f32<<<16, 256>>>(b.gate, (size_t)M * kInkHeads * kInkHeadDim, seed * 7, 2.0f, 0.0f);
     run_old(b, M, n_sp);
     run_new(b, M, n_sp);
-    for (int i = 0; i < 2; ++i) k_ink_flash_gqa_merge<<<dim3(kInkHeads, M), 128>>>(b.pm[i], b.pl[i], b.po[i], b.gate, b.out[i], M, n_sp);
+    k_ink_flash_gqa_merge<<<dim3(kInkHeads, M), 128>>>(b.pm[0], b.pl[0], b.po[0], b.gate, b.out[0], M, n_sp);
+    rtx3090::k_ink_attn_merge128<<<dim3(kInkHeads, M), 128>>>(b.pm[1], b.pl[1], b.po[1], b.gate, b.out[1], M, n_sp);   // the merge the runner pairs with the new kernel
     const cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) { std::printf("CUDA error %s\n", cudaGetErrorString(e)); return 1000; }
     const size_t n = (size_t)M * kInkHeads * kInkHeadDim;
