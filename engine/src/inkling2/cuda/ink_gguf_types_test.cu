@@ -326,6 +326,106 @@ static int run_tc_test(int wt, bool gu, std::mt19937& rng, int P = 40) {
     return worst / (rms + 1e-30) < 2e-4 ? 0 : 1;
 }
 
+// The one-token decode kernels (rtx3090::k_ink_moe_gu_q4k_dec, k_ink_moe_dn_q5q8_dec) against k_ink_moe_gu/dn_gguf_dp4a<1>: one token routed to 8 distinct
+// experts (42+ MB of weights, past the 6 MB L2), then the time of each kernel over 50 calls.
+static int run_dec_test(uint32_t dn_type, std::mt19937& rng) {
+    constexpr int NE = 8;
+    const size_t rb_gu = ink_gguf_row_bytes(12u, kInkHidden), rb_dn = ink_gguf_row_bytes(dn_type, kInkInter);
+    const size_t gu_bytes = (size_t)(2 * kInkInter) * rb_gu, dn_bytes = (size_t)kInkHidden * rb_dn;
+    const uint32_t dn_off = (uint32_t)((32 + gu_bytes + 31) & ~(size_t)31);
+    const size_t body_sz = ((size_t)dn_off + dn_bytes + 4095) & ~(size_t)4095;
+    std::vector<uint8_t> all(body_sz * NE);
+    for (auto& b : all) b = (uint8_t)(rng() & 255);
+    std::uniform_real_distribution<float> dsc(0.002f, 0.05f);
+    InkGgufExpertHeader hdr{0x47475546u, 12u, dn_type, 0u, 1.0f, 1.0f, 1.0f, 0u};
+    const size_t bb_dn = dn_type == 8 ? 34 : 22;
+    for (int e = 0; e < NE; ++e) {
+        uint8_t* body = all.data() + (size_t)e * body_sz;
+        std::memcpy(body, &hdr, sizeof(hdr));
+        for (size_t r = 0; r < 2 * (size_t)kInkInter; ++r)
+            for (size_t i = 0; i < rb_gu / 144; ++i) {
+                const uint16_t h = f16_bits(dsc(rng)), hm = f16_bits(dsc(rng));
+                std::memcpy(body + 32 + r * rb_gu + i * 144, &h, 2);
+                std::memcpy(body + 32 + r * rb_gu + i * 144 + 2, &hm, 2);
+            }
+        for (size_t r = 0; r < (size_t)kInkHidden; ++r)
+            for (size_t i = 0; i < rb_dn / bb_dn; ++i) {
+                const uint16_t h = f16_bits(dsc(rng));
+                std::memcpy(body + dn_off + r * rb_dn + i * bb_dn, &h, 2);
+            }
+    }
+    uint8_t* d_all = dalloc<uint8_t>(all.size());
+    INK_CK(cudaMemcpy(d_all, all.data(), all.size(), cudaMemcpyHostToDevice));
+    std::vector<InkExpertDev> hex(128, InkExpertDev{0, dn_off, (uint8_t)FMT_GGUF_RAW, (uint8_t)FMT_GGUF_RAW, 0});
+    for (int e = 0; e < NE; ++e) hex[e].body_off = (uint64_t)e * body_sz;
+    InkExpertDev* d_ex = dalloc<InkExpertDev>(128);
+    INK_CK(cudaMemcpy(d_ex, hex.data(), 128 * sizeof(InkExpertDev), cudaMemcpyHostToDevice));
+    InkMoeTables tb{};
+    tb.cnt = dalloc<int32_t>(128); tb.off = dalloc<int32_t>(129); tb.active = dalloc<int32_t>(128); tb.nact = dalloc<int32_t>(1);
+    tb.pairs = dalloc<int32_t>(NE); tb.tok_idx = dalloc<int32_t>(NE);
+    std::vector<int32_t> h_cnt(128, 0), h_off(129, NE), h_act(128, 0), h_pairs(NE), h_tok(NE, 0);
+    for (int e = 0; e < NE; ++e) { h_cnt[e] = 1; h_off[e] = e; h_act[e] = e; h_pairs[e] = e; }
+    const int32_t nact = NE;
+    INK_CK(cudaMemcpy(tb.cnt, h_cnt.data(), 128 * 4, cudaMemcpyHostToDevice));
+    INK_CK(cudaMemcpy(tb.off, h_off.data(), 129 * 4, cudaMemcpyHostToDevice));
+    INK_CK(cudaMemcpy(tb.active, h_act.data(), 128 * 4, cudaMemcpyHostToDevice));
+    INK_CK(cudaMemcpy(tb.nact, &nact, 4, cudaMemcpyHostToDevice));
+    INK_CK(cudaMemcpy(tb.pairs, h_pairs.data(), NE * 4, cudaMemcpyHostToDevice));
+    INK_CK(cudaMemcpy(tb.tok_idx, h_tok.data(), NE * 4, cudaMemcpyHostToDevice));
+    std::normal_distribution<float> dn(0.0f, 1.0f);
+    std::vector<float> x(kInkHidden), h((size_t)NE * kInkInter);
+    for (auto& v : x) v = dn(rng);
+    for (auto& v : h) v = dn(rng);
+    float* d_x = dalloc<float>(x.size()); float* d_h = dalloc<float>(h.size());
+    INK_CK(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
+    INK_CK(cudaMemcpy(d_h, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+    InkQ8_1_G32* d_xq = dalloc<InkQ8_1_G32>(kInkHidden / 32);
+    InkQ8_1_G32* d_hq = dalloc<InkQ8_1_G32>((size_t)NE * (kInkInter / 32));
+    k_ink_quant_q8_1_g32<<<(kInkHidden / 32 + 7) / 8, 256>>>(d_x, d_xq, 1, kInkHidden);
+    k_ink_quant_q8_1_g32<<<(NE * (kInkInter / 32) + 7) / 8, 256>>>(d_h, d_hq, NE, kInkInter);
+    std::vector<float> ones(NE, 1.0f);
+    float* d_w = dalloc<float>(NE);
+    INK_CK(cudaMemcpy(d_w, ones.data(), NE * 4, cudaMemcpyHostToDevice));
+    float *d_ga = dalloc<float>(h.size()), *d_gb = dalloc<float>(h.size());
+    float *d_ya = dalloc<float>((size_t)NE * kInkHidden), *d_yb = dalloc<float>((size_t)NE * kInkHidden);
+    auto old_gu = [&] { k_ink_moe_gu_gguf_dp4a<1><<<dim3(kInkInter / 4, NE), 128>>>(d_all, d_ex, tb, d_xq, d_x, d_ga, 0); };
+    auto new_gu = [&] { rtx3090::launch_moe_gu_dec(0, NE, d_all, d_ex, tb, d_xq, d_gb); };
+    auto old_dn = [&] { k_ink_moe_dn_gguf_dp4a<1><<<dim3(kInkHidden / 4, NE), 128>>>(d_all, d_ex, tb, d_hq, d_h, d_w, d_ya, 0); };
+    auto new_dn = [&] { rtx3090::launch_moe_dn_dec(0, dn_type, NE, d_all, d_ex, tb, d_hq, d_w, d_yb); };
+    old_gu(); new_gu(); old_dn(); new_dn();
+    INK_CK(cudaGetLastError());
+    INK_CK(cudaDeviceSynchronize());
+    auto cmp = [&](const float* da, const float* db, size_t n, const char* tag) {
+        std::vector<float> a(n), b(n);
+        INK_CK(cudaMemcpy(a.data(), da, n * 4, cudaMemcpyDeviceToHost));
+        INK_CK(cudaMemcpy(b.data(), db, n * 4, cudaMemcpyDeviceToHost));
+        double ss = 0, worst = 0;
+        for (size_t i = 0; i < n; ++i) { ss += (double)a[i] * a[i]; worst = std::max(worst, std::fabs((double)a[i] - b[i])); }
+        const double rel = worst / (std::sqrt(ss / n) + 1e-30);
+        std::printf("  decode %s: max |new - dp4a<1>| = %.2g of the RMS %s\n", tag, rel, rel < 1e-4 ? "ok" : "FAIL");
+        return rel < 1e-4 ? 0 : 1;
+    };
+    int fails = cmp(d_ga, d_gb, h.size(), "gate/up Q4_K");
+    fails += cmp(d_ya, d_yb, (size_t)NE * kInkHidden, dn_type == 8 ? "down Q8_0" : "down Q5_0");
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0); cudaEventCreate(&e1);
+    auto time = [&](auto&& f) {
+        for (int i = 0; i < 3; ++i) f();
+        cudaEventRecord(e0);
+        for (int i = 0; i < 50; ++i) f();
+        cudaEventRecord(e1); INK_CK(cudaEventSynchronize(e1));
+        float ms = 0; cudaEventElapsedTime(&ms, e0, e1); return ms / 50;
+    };
+    const double gb_gu = (double)NE * gu_bytes / 1e9, gb_dn = (double)NE * dn_bytes / 1e9;
+    const float to = time(old_gu), tn = time(new_gu), so = time(old_dn), sn = time(new_dn);
+    std::printf("  timing 8 experts gate/up: dp4a<1> %.1f us (%.0f GB/s), new %.1f us (%.0f GB/s) | down: dp4a<1> %.1f us (%.0f GB/s), new %.1f us (%.0f GB/s)\n",
+                to * 1e3, gb_gu / to * 1e3, tn * 1e3, gb_gu / tn * 1e3, so * 1e3, gb_dn / so * 1e3, sn * 1e3, gb_dn / sn * 1e3);
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    cudaFree(d_all); cudaFree(d_ex); cudaFree(tb.cnt); cudaFree(tb.off); cudaFree(tb.active); cudaFree(tb.nact); cudaFree(tb.pairs); cudaFree(tb.tok_idx);
+    cudaFree(d_x); cudaFree(d_h); cudaFree(d_xq); cudaFree(d_hq); cudaFree(d_w); cudaFree(d_ga); cudaFree(d_gb); cudaFree(d_ya); cudaFree(d_yb);
+    return fails;
+}
+
 // ./ink_gguf_types_test bench: time of the row-dot kernel per type on a weight block larger than the L2, for 1 token (decode) and 16 tokens (prefill group).
 static size_t bench_rb(int t, int K) {
     switch (t) {
@@ -415,6 +515,9 @@ int main(int argc, char** argv) {
         fails += run_tc_test(8, true, rng, P);
         fails += run_tc_test(8, false, rng, P);
     }
+    std::printf("one-token decode kernels against the dp4a kernels:\n");
+    fails += run_dec_test(6u, rng);
+    fails += run_dec_test(8u, rng);
     if (fails == 0) std::printf("ALL GGUF TYPE ROW-DOT TESTS PASSED\n");
     else            std::printf("FAILED: %d\n", fails);
     return fails ? 1 : 0;

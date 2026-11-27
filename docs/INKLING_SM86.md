@@ -57,3 +57,21 @@ Same partials and the same merge kernel; one decode row of a global visit gets 1
 Checks: `ink_rtx3090_attn_test` (324 cases, M 1-4, global and SWA, K8V4 and K8V8, 8-32 splits) agrees with the
 old kernel within 2.7e-4 of the output's RMS; a greedy 80-token continuation matches the old kernel for 23 tokens
 and then takes another near-tie word. Switch: `STRATA_INK_3090_ATTN=0` keeps the old kernel (default on for sm_86).
+
+## One-token kernels for the Q4_K / Q5_0 / Q8_0 experts
+
+`rtx3090::k_ink_moe_gu_q4k_dec` and `k_ink_moe_dn_q5q8_dec<6 / 8>` (`ink_rtx3090_moe_dec.cuh`) replace
+`k_ink_moe_gu/dn_gguf_dp4a<1>` for a decode step when the layer's experts are all Q4_K (gate/up) and Q5_0 or Q8_0
+(down). Gate/up: a warp owns two outputs (36 super-blocks), a lane takes 16 bytes of nibbles plus the 16-byte
+super-block head per task. Down: a warp owns 8 rows (288 blocks), a lane reads a whole block as aligned 4-byte
+words (funnel-shifted when the block starts 2 bytes off). The token's Q8_1 activation sits in shared memory.
+
+| one token, 8 experts (test, weights past the L2) | dp4a<1> | new |
+|---|---:|---:|
+| gate/up Q4_K | 65 us | 41-55 us |
+| down Q5_0 | 66-74 us | 27 us |
+| down Q8_0 | 68-79 us | 35 us |
+| `--bench` decode after 4,096 tokens | 60.8 tok/s | **74.6 tok/s** |
+
+`ink_gguf_types_test`: the new kernels agree with dp4a<1> within 3.6e-5 of the RMS (same Q8_1 codes, another
+summation order). Switch: `STRATA_INK_3090_MOE_DEC=0` keeps the old kernels.

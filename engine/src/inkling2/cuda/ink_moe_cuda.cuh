@@ -4315,6 +4315,8 @@ struct InkLayerMoeInfo {
 #include "ink_moe_prefill.cuh"   // k_ink_moe_pf_fp16tc: the 64-token-tile prefill MoE (sm_80..89), see the header
 
 
+#include "ink_rtx3090_moe_dec.cuh"   // one-token Q4_K gate/up and Q5_0 / Q8_0 down kernels (STRATA_INK_3090_MOE_DEC)
+
 // GGUF expert dp4a kernels specialised by type (decode and verify batches): the layer's type is known on the host (InkLayerMoeInfo::gguf_gu_t / gguf_dn_t)
 template <int MM>
 inline void launch_gu_gguf_spec(dim3 g, cudaStream_t st, uint32_t gt, const uint8_t* s4, const InkExpertDev* ex, const InkMoeTables& tb,
@@ -4692,7 +4694,9 @@ inline void launch_ink_moe_dispatch_only(
             if (rco_mask & 256u) k_ink_moe_gguf_mmq<true, 6><<<g_gu_mmq, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
         }
         static const int spec_on = [] { const char* e = std::getenv("STRATA_INK_GGUF_SPEC"); return !(e && e[0] == '0'); }();
-        if (gmt == 1) {
+        if (gmt == 1 && info.gguf_gu_t == 12u && rtx3090::moe_dec_on()) {
+            rtx3090::launch_moe_gu_dec(st, max_act, sec4_base, experts, ws.tb, ws.xq_g32, ws.h_f32);
+        } else if (gmt == 1) {
             launch_gu_gguf_spec<1>(g_gu, st, spec_on ? info.gguf_gu_t : 0u, sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
         } else if (gmt == 2) {
             launch_gu_gguf_spec<2>(g_gu, st, spec_on ? info.gguf_gu_t : 0u, sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
@@ -4713,7 +4717,9 @@ inline void launch_ink_moe_dispatch_only(
         const dim3 g_dn_mmq(kInkHidden / 64, max_act);
         if ((skip_q80 & 4) && (rco_mask & 128u)) k_ink_moe_gguf_mmq<false, 12><<<g_dn_mmq, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
         if ((skip_q80 & 4) && (rco_mask & 256u)) k_ink_moe_gguf_mmq<false, 6><<<g_dn_mmq, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
-        if (gmt == 1) {
+        if (gmt == 1 && (info.gguf_dn_t == 6u || info.gguf_dn_t == 8u) && rtx3090::moe_dec_on()) {
+            rtx3090::launch_moe_dn_dec(st, info.gguf_dn_t, max_act, sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
+        } else if (gmt == 1) {
             launch_dn_gguf_spec<1>(g_dn, st, spec_on ? info.gguf_dn_t : 0u, sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
         } else if (gmt == 2) {
             launch_dn_gguf_spec<2>(g_dn, st, spec_on ? info.gguf_dn_t : 0u, sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
