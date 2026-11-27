@@ -80,4 +80,120 @@ __global__ void __launch_bounds__(32 * kQ8fM1Warps) k_ink_gemm_q8f_m1(InkMultiPr
 #endif
 }
 
+// One-token depth mix (k_ink_attn_res_mix for M = 1): k_ink_attn_res_mix runs one CTA of 256 threads that reads the S states twice and reduces in
+// several rounds (9.4 us a call on an RTX 3090). Here 576 threads hold one float4 of every state in registers (D = 2304), all loads first, one
+// reduction round for every norm and dot, the softmax by NQ threads, then the weighted sum from the registers and one more round for the output norms.
+constexpr int kResMixThreads = kInkHidden / 4;   // 576
+
+template <int NQ>
+__global__ void __launch_bounds__(kResMixThreads) k_ink_attn_res_mix_m1(DepthStatePtrs states, const float* __restrict__ queries, float* __restrict__ out,
+                                                                         const float* __restrict__ nw0, const float* __restrict__ nw1, const float* __restrict__ nw2) {
+    constexpr int D = kInkHidden, NWP = kResMixThreads / 32;   // 18 warps
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int S = states.count;
+    __shared__ float s_red[NWP][8][1 + NQ];
+    __shared__ float s_tot[8][1 + NQ];
+    __shared__ float s_prob[NQ][8];
+    __shared__ float s_red2[NWP][NQ];
+    __shared__ float s_inv2[NQ];
+    float4 xs[8];
+#pragma unroll
+    for (int s = 0; s < 8; ++s) xs[s] = (s < S) ? reinterpret_cast<const float4*>(states.p[s])[tid] : make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 qv[NQ];
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) qv[q] = reinterpret_cast<const float4*>(queries + (size_t)q * D)[tid];
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        if (s < S) {
+            const float4 v = xs[s];
+            float ss = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            ss = warp_sum(ss);
+            if (lane == 0) s_red[warp][s][0] = ss;
+#pragma unroll
+            for (int q = 0; q < NQ; ++q) {
+                float dq = v.x * qv[q].x + v.y * qv[q].y + v.z * qv[q].z + v.w * qv[q].w;
+                dq = warp_sum(dq);
+                if (lane == 0) s_red[warp][s][1 + q] = dq;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < S * (1 + NQ)) {
+        const int s = tid / (1 + NQ), c = tid % (1 + NQ);
+        float v = 0.0f;
+#pragma unroll
+        for (int w = 0; w < NWP; ++w) v += s_red[w][s][c];
+        s_tot[s][c] = v;
+    }
+    __syncthreads();
+    if (tid < NQ) {
+        const int q = tid;
+        const float inv_sqrt_d = rsqrtf((float)D);
+        float sc[8], inv[8], mx = -1e30f;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            if (s < S) {
+                inv[s] = rsqrtf(s_tot[s][0] / (float)D + kInkRmsEps);
+                sc[s] = s_tot[s][1 + q] * inv[s] * inv_sqrt_d;
+                mx = fmaxf(mx, sc[s]);
+            }
+        }
+        float sum = 0.0f;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) if (s < S) { sc[s] = expf(sc[s] - mx); sum += sc[s]; }
+        const float inv_s = 1.0f / sum;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) if (s < S) s_prob[q][s] = sc[s] * inv_s * inv[s];
+    }
+    __syncthreads();
+    float4 o[NQ];
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {
+        float ax = 0.f, ay = 0.f, az = 0.f, aw = 0.f;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            if (s < S) {
+                const float w = s_prob[q][s];
+                ax = fmaf(w, xs[s].x, ax); ay = fmaf(w, xs[s].y, ay); az = fmaf(w, xs[s].z, az); aw = fmaf(w, xs[s].w, aw);
+            }
+        }
+        o[q] = make_float4(ax, ay, az, aw);
+        float ss = ax * ax + ay * ay + az * az + aw * aw;
+        ss = warp_sum(ss);
+        if (lane == 0) s_red2[warp][q] = ss;
+    }
+    const bool any_nw = nw0 || nw1 || nw2;
+    if (any_nw) {
+        __syncthreads();
+        if (tid < NQ) {
+            float v = 0.0f;
+#pragma unroll
+            for (int w = 0; w < NWP; ++w) v += s_red2[w][tid];
+            s_inv2[tid] = rsqrtf(v / (float)D + kInkRmsEps);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {
+        const float* nw = (q == 0) ? nw0 : (q == 1 ? nw1 : nw2);
+        float4 v = o[q];
+        if (nw) {
+            const float inv = s_inv2[q];
+            const float4 wv = reinterpret_cast<const float4*>(nw)[tid];
+            v = make_float4(v.x * inv * wv.x, v.y * inv * wv.y, v.z * inv * wv.z, v.w * inv * wv.w);
+        }
+        reinterpret_cast<float4*>(out + (size_t)q * D)[tid] = v;
+    }
+}
+
+// true when it ran (one token, D = 2304, at most 8 states, 1 or 3 queries)
+inline bool launch_attn_res_mix_m1(cudaStream_t st, const DepthStatePtrs& stp, const float* queries, float* out, int n_q, int M, int D,
+                                   const float* nw0 = nullptr, const float* nw1 = nullptr, const float* nw2 = nullptr) {
+    if (M != 1 || D != kInkHidden || stp.count > 8 || !dense_on()) return false;
+    if (n_q == 1)      k_ink_attn_res_mix_m1<1><<<1, kResMixThreads, 0, st>>>(stp, queries, out, nw0, nw1, nw2);
+    else if (n_q == 3) k_ink_attn_res_mix_m1<3><<<1, kResMixThreads, 0, st>>>(stp, queries, out, nw0, nw1, nw2);
+    else return false;
+    return true;
+}
+
 }  // namespace strata::ink::rtx3090

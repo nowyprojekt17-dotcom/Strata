@@ -99,3 +99,16 @@ no longer gives the same bits as the same token in a prefill chunk (another floa
 int8, the compact mode's layout) instead of BF16: 0.46 GB read per token instead of 0.92 GB. In a 4K-context decode
 trace the head kernel takes 0.60 ms a token (`k_ink_q8row_unembed_dp4a`) against 1.14 ms (`k_ink_gemv_multi_bf16`).
 A greedy 80-token continuation is token-identical to the BF16 head. `=0` keeps the BF16 head.
+
+## One-token depth mix
+
+`rtx3090::k_ink_attn_res_mix_m1<1 / 3>` (`ink_rtx3090_dense.cuh`) replaces the one-CTA `k_ink_attn_res_mix` at
+every M = 1 call site: 576 threads hold one float4 of every depth state in registers, one reduction round for
+the norms and dots, one for the output norms. 452 -> 246 us a token at 4K context. `ink_rtx3090_dense_test`
+checks it within 7e-7 of the RMS. Switch: `STRATA_INK_3090_DENSE=0` (with the Q8_0 kernel).
+
+| `--bench`, k8v4, `--draft off`, after these changes | decode |
+|---|---:|
+| 4,096-token prompt | 88.5 tok/s |
+| 32,768-token prompt | 80.5 tok/s |
+| 120,000-token prompt | 66.2 tok/s |

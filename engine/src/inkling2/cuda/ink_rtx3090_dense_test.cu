@@ -69,6 +69,46 @@ int main() {
         for (int i = 0; i < nmat; ++i) cudaFree(mp.Y[i]);
         cudaFree(d_x); cudaFree(d_xq); cudaFree(d_xs);
     }
+    // the one-token depth mix against k_ink_attn_res_mix (one CTA): S states, 1 or 3 queries, with and without the output norms
+    {
+        const int D = kInkHidden;
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float*> dst(8);
+        for (int s = 0; s < 8; ++s) {
+            std::vector<float> v(D);
+            for (auto& x : v) x = nd(rng) * (0.5f + s);
+            dst[s] = dalloc<float>(D);
+            INK_CK(cudaMemcpy(dst[s], v.data(), D * 4, cudaMemcpyHostToDevice));
+        }
+        std::vector<float> qh(3 * D), nwh(3 * D);
+        for (auto& x : qh) x = nd(rng);
+        for (auto& x : nwh) x = 1.0f + 0.1f * nd(rng);
+        float *d_q = dalloc<float>(3 * D), *d_nw = dalloc<float>(3 * D), *d_a = dalloc<float>(3 * D), *d_b = dalloc<float>(3 * D);
+        INK_CK(cudaMemcpy(d_q, qh.data(), 3 * D * 4, cudaMemcpyHostToDevice));
+        INK_CK(cudaMemcpy(d_nw, nwh.data(), 3 * D * 4, cudaMemcpyHostToDevice));
+        for (int S : {2, 5, 8})
+            for (int nq : {1, 3})
+                for (int norm = 0; norm < 2; ++norm) {
+                    DepthStatePtrs stp{};
+                    for (int s = 0; s < S; ++s) stp.p[s] = dst[s];
+                    stp.count = S;
+                    const float* n0 = norm ? d_nw : nullptr;
+                    const float* n1 = norm ? d_nw + D : nullptr;
+                    const float* n2 = norm ? d_nw + 2 * D : nullptr;
+                    k_ink_attn_res_mix<<<1, 256>>>(stp, d_q, d_a, nq, 1, D, n0, n1, n2);
+                    rtx3090::launch_attn_res_mix_m1(0, stp, d_q, d_b, nq, 1, D, n0, n1, n2);
+                    INK_CK(cudaDeviceSynchronize());
+                    std::vector<float> a(nq * D), b(nq * D);
+                    INK_CK(cudaMemcpy(a.data(), d_a, nq * D * 4, cudaMemcpyDeviceToHost));
+                    INK_CK(cudaMemcpy(b.data(), d_b, nq * D * 4, cudaMemcpyDeviceToHost));
+                    double ss = 0, worst = 0;
+                    for (int i = 0; i < nq * D; ++i) { ss += (double)a[i] * a[i]; worst = std::max(worst, std::fabs((double)a[i] - b[i])); }
+                    const double rel = worst / (std::sqrt(ss / (nq * D)) + 1e-30);
+                    const bool ok = rel < 1e-5;
+                    fails += ok ? 0 : 1;
+                    if (!ok || (S == 5 && nq == 3)) std::printf("depth mix S=%d nq=%d norm=%d: max |new - old| %.2g of the RMS %s\n", S, nq, norm, rel, ok ? "ok" : "FAIL");
+                }
+    }
     std::printf("%s\n", fails ? "FAIL" : "ALL AGREE");
     return fails ? 1 : 0;
 }

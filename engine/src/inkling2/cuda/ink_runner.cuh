@@ -4391,7 +4391,7 @@ struct InkCudaRunner {
                             stp, q_res, d_mixed, nq, M, kInkHidden, nw_q, is_swa ? nullptr : nw_k, is_swa ? nullptr : nw_v, fp8_eng.d_inp_amax);
                     }
                     has_pre_amax = true;
-                } else {
+                } else if (!rtx3090::launch_attn_res_mix_m1(st, stp, q_res, d_mixed, nq, M, kInkHidden, nw_q, is_swa ? nullptr : nw_k, is_swa ? nullptr : nw_v)) {
                     k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, q_res, d_mixed, nq, M, kInkHidden, nw_q, is_swa ? nullptr : nw_k, is_swa ? nullptr : nw_v);
                 }
                 in_q = d_mixed;
@@ -5442,7 +5442,8 @@ struct InkCudaRunner {
                             m.trunk_ptr_stage(cur_stage, p + ".controllers.mlp.forget_weight"),
                             mlp_nw, d_moe_in, M, /*cat_ready=*/true);
                     } else {
-                        k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, q_mlp, d_moe_in, 1, M, kInkHidden);
+                        if (!rtx3090::launch_attn_res_mix_m1(st, stp, q_mlp, d_moe_in, 1, M, kInkHidden))
+                            k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, q_mlp, d_moe_in, 1, M, kInkHidden);
                         run_loop_control_q8_norm(
                             d_moe_in, d_msgs + 3 * n_hid,
                             m.trunk_ptr_stage(cur_stage, p + ".controllers.mlp.down_weight"),
@@ -5483,7 +5484,8 @@ struct InkCudaRunner {
                     if (pf_bf16_res) rtx5090::k_ink_attn_res_mix_1pass<true><<<M, 256, 0, st>>>(stp, q_mlp, d_moe_in, 1, M, kInkHidden, mlp_nw);
                     else             rtx5090::k_ink_attn_res_mix_1pass<false><<<M, 256, 0, st>>>(stp, q_mlp, d_moe_in, 1, M, kInkHidden, mlp_nw);
                 } else {
-                    k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, q_mlp, d_moe_in, 1, M, kInkHidden, mlp_nw);
+                    if (!rtx3090::launch_attn_res_mix_m1(st, stp, q_mlp, d_moe_in, 1, M, kInkHidden, mlp_nw))
+                        k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, q_mlp, d_moe_in, 1, M, kInkHidden, mlp_nw);
                 }
             }
         }
@@ -5763,7 +5765,8 @@ struct InkCudaRunner {
                 rtx5090::k_ink_attn_res_mix_1pass<true><<<M, 256, 0, st>>>(
                     stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden);
             } else {
-                k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden);
+                if (!rtx3090::launch_attn_res_mix_m1(st, stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden))
+                    k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden);
             }
             k_ink_rms_norm<<<M, 256, 0, st>>>(d_moe_in, (const float*)m.trunk_ptr("model.llm.norm.weight"), d_h_norm, nullptr, M, kInkHidden);
             if (want_taps) INK_CK(cudaMemcpyAsync(d_taps[3], d_h_norm, n_hid * 4, cudaMemcpyDeviceToDevice, st));
@@ -5870,7 +5873,8 @@ struct InkCudaRunner {
         for (int b = 0; b < n_blocks; ++b) stp.p[b] = block_ptrs[b];
         stp.p[n_blocks] = d_cur;
         stp.count = n_blocks + 1;
-        k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden);
+        if (!rtx3090::launch_attn_res_mix_m1(st, stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden))
+            k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden);
         k_ink_rms_norm<<<M, 256, 0, st>>>(d_moe_in, (const float*)m.trunk_ptr("model.llm.norm.weight"), d_h_norm, nullptr, M, kInkHidden);
         if (want_taps) INK_CK(cudaMemcpyAsync(d_taps[3], d_h_norm, n_hid * 4, cudaMemcpyDeviceToDevice, st));
     }
@@ -6145,7 +6149,8 @@ struct InkCudaRunner {
                 }
                 stp.p[n_blocks] = d_cur;
                 stp.count = n_blocks + 1;
-                k_ink_attn_res_mix<<<mc, 256, 0, st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, mc, D);
+                if (!rtx3090::launch_attn_res_mix_m1(st, stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, mc, D))
+                    k_ink_attn_res_mix<<<mc, 256, 0, st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, mc, D);
                 k_ink_rms_norm<<<mc, 256, 0, st>>>(d_moe_in, (const float*)m.trunk_ptr("model.llm.norm.weight"), d_h_norm, nullptr, mc, D);
                 if (want_taps) {
                     for (int t = 0; t < 3; ++t) {
@@ -6383,7 +6388,8 @@ struct InkCudaRunner {
                 }
                 stp.p[n_blk_all] = d_cur;
                 stp.count = n_blk_all + 1;
-                k_ink_attn_res_mix<<<mc, 256, 0, st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, mc, kInkHidden);
+                if (!rtx3090::launch_attn_res_mix_m1(st, stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, mc, kInkHidden))
+                    k_ink_attn_res_mix<<<mc, 256, 0, st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, mc, kInkHidden);
                 k_ink_rms_norm<<<mc, 256, 0, st>>>(d_moe_in, (const float*)m.trunk_ptr("model.llm.norm.weight"), d_h_norm, nullptr, mc, kInkHidden);
                 if (want_taps) {
                     for (int t = 0; t < 3; ++t) {
