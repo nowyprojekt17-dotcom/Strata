@@ -1154,7 +1154,8 @@ __device__ __forceinline__ void ink_gguf_row_dot_multi(
 // bit of a GSQ-RCO expert type in the STRATA_INK_IQ_TC_MASK word (the dp4a kernels skip the types whose bit is set; bits 8.. of their skip argument)
 __device__ __forceinline__ bool ink_rco_tc_skips(int skip, uint32_t t) {
     if (!(skip & 4)) return false;
-    const int bit = (t == 16u) ? 0 : (t == 17u) ? 1 : (t == 18u) ? 2 : (t == 19u) ? 3 : (t == 21u) ? 4 : (t == 22u) ? 5 : (t == 42u) ? 6 : -1;
+    const int bit = (t == 16u) ? 0 : (t == 17u) ? 1 : (t == 18u) ? 2 : (t == 19u) ? 3 : (t == 21u) ? 4 : (t == 22u) ? 5 : (t == 42u) ? 6
+                  : (t == 12u) ? 7 : (t == 6u) ? 8 : -1;   // 7, 8: Q4_K and Q5_0 (the Q4_K_M files), on the same tensor-core kernel
     return bit >= 0 && ((skip >> (8 + bit)) & 1);
 }
 
@@ -1421,7 +1422,40 @@ template <int WT>
 __device__ __forceinline__ void ink_iq_wfrag(const uint8_t* row, int b, int tig, uint32_t& wlo, uint32_t& whi, float& dlo, float& dhi, float& delta) {
     const int h = tig & 1;
     delta = 0.0f;
-    if constexpr (WT == 42) {   // Q2_0: 64 values / 18 bytes, two 32-blocks per block; value (q - 1) * d
+    if constexpr (WT == 8) {    // Q8_0: 32 values / 34 bytes (d, 32 int8)
+        const uint8_t* blk = row + (size_t)b * 34u;
+        wlo = ld32_u(blk + 2 + 4 * tig);
+        whi = ld32_u(blk + 18 + 4 * tig);
+        dlo = dhi = f16_to_f32(ld16_u(blk));
+        (void)h;
+    } else if constexpr (WT == 6) {    // Q5_0: 32 values / 22 bytes (d, 32 high bits, 16 bytes of nibbles); value (nibble | high bit << 4) - 16, times d
+        const uint8_t* blk = row + (size_t)b * 22u;
+        const uint32_t qh = ld32_u(blk + 2);
+        const uint32_t q = ld32_u(blk + 6 + 4 * tig);   // low nibbles: k = 4*tig..+3, high nibbles: k = 16 + 4*tig..+3
+        // spread 4 high bits to bit 4 of each byte
+        auto spread = [](uint32_t x) { return ((x & 1u) << 4) | ((x & 2u) << 11) | ((x & 4u) << 18) | ((x & 8u) << 25); };
+        wlo = __vsub4((q & 0x0F0F0F0Fu) | spread((qh >> (4 * tig)) & 0xFu), 0x10101010u);
+        whi = __vsub4(((q >> 4) & 0x0F0F0F0Fu) | spread((qh >> (16 + 4 * tig)) & 0xFu), 0x10101010u);
+        dlo = dhi = f16_to_f32(ld16_u(blk));
+        (void)h;
+    } else if constexpr (WT == 12) {   // Q4_K: 256 values / 144 bytes (d, dmin, 12 bytes of 6-bit scales and mins, 128 bytes of nibbles);
+        // value d * sc * q - dmin * m. The min term goes to `delta` as an absolute value (times the token's Q8_1 sum s in the kernel).
+        const int sb = b >> 3, j = b & 7;
+        const uint8_t* blk = row + (size_t)sb * 144u;
+        const float d = f16_to_f32(ld16_u(blk)), dmin = f16_to_f32(ld16_u(blk + 2));
+        const uint8_t* sc = blk + 4;
+        uint32_t s6, m6;
+        if (j < 4) { s6 = sc[j] & 63u; m6 = sc[j + 4] & 63u; }
+        else       { s6 = (sc[j + 4] & 0xFu) | ((sc[j - 4] >> 6) << 4); m6 = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4); }
+        // 64-value chunk j / 2: its 32 bytes hold sub-block j (low nibbles) and j + 1 (high nibbles)
+        const uint8_t* qs = blk + 16 + 32 * (j >> 1);
+        const int sh = 4 * (j & 1);
+        wlo = (ld32_u(qs + 4 * tig) >> sh) & 0x0F0F0F0Fu;
+        whi = (ld32_u(qs + 16 + 4 * tig) >> sh) & 0x0F0F0F0Fu;
+        dlo = dhi = d * (float)s6;
+        delta = -dmin * (float)m6;
+        (void)h;
+    } else if constexpr (WT == 42) {   // Q2_0: 64 values / 18 bytes, two 32-blocks per block; value (q - 1) * d
         const uint8_t* blk = row + (size_t)(b >> 1) * 18u;
         const float d = f16_to_f32(ld16_u(blk));
         const uint8_t* qp = blk + 2 + (b & 1) * 8;
@@ -1506,7 +1540,7 @@ __global__ void __launch_bounds__(128) k_ink_moe_iq_tc(
     const float* __restrict__ topk_w,         // DN only
     float* __restrict__ out) {                // GU: h_f32 [P][1152]; DN: y_pair [P][2304]
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    static_assert(GU == (WT != 42), "the 256-value formats are the gate/up types, Q2_0 the down type of these files");
+    static_assert(WT == 6 || WT == 12 || GU == (WT != 42), "the 256-value IQ formats are the gate/up types, Q2_0 the down type of these files");
     const int ai = blockIdx.y;
     if (ai >= *tb.nact) return;
     const int e = tb.active[ai];
@@ -1519,7 +1553,8 @@ __global__ void __launch_bounds__(128) k_ink_moe_iq_tc(
     constexpr int NB = K >> 5;
     constexpr int NMAT = GU ? 2 : 1;
     constexpr bool DUAL = (WT == 17 || WT == 22);
-    constexpr bool DELTA = (WT == 19);
+    constexpr bool DELTA = (WT == 19 || WT == 12);
+    constexpr bool ABS_DELTA = (WT == 12);   // Q4_K's delta is the block's -dmin * m itself, not a multiple of the scale
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, tig = lane & 3;
     const int r0 = (blockIdx.x * 4 + warp) * 16;
@@ -1585,10 +1620,11 @@ __global__ void __launch_bounds__(128) k_ink_moe_iq_tc(
                     acc[mt][2] = fmaf(d1l * xd0, (float)c[2], acc[mt][2]);
                     acc[mt][3] = fmaf(d1l * xd1, (float)c[3], acc[mt][3]);
                     if constexpr (DELTA) {
-                        acc[mt][0] = fmaf(d0l * t0, xs0, acc[mt][0]);
-                        acc[mt][1] = fmaf(d0l * t0, xs1, acc[mt][1]);
-                        acc[mt][2] = fmaf(d1l * t1, xs0, acc[mt][2]);
-                        acc[mt][3] = fmaf(d1l * t1, xs1, acc[mt][3]);
+                        const float u0 = ABS_DELTA ? t0 : d0l * t0, u1 = ABS_DELTA ? t1 : d1l * t1;
+                        acc[mt][0] = fmaf(u0, xs0, acc[mt][0]);
+                        acc[mt][1] = fmaf(u0, xs1, acc[mt][1]);
+                        acc[mt][2] = fmaf(u1, xs0, acc[mt][2]);
+                        acc[mt][3] = fmaf(u1, xs1, acc[mt][3]);
                     }
                 }
             }
@@ -1611,6 +1647,158 @@ __global__ void __launch_bounds__(128) k_ink_moe_iq_tc(
                 }
             }
         }
+    }
+#else
+    (void)sec4_base; (void)experts; (void)tb; (void)aq; (void)topk_w; (void)out;
+#endif
+}
+
+// ============================================================================
+// Tiled int8 tensor-core expert GEMM for prefill (Q4_K 12 and Q5_0 6, the types of the Q4_K_M files), sm_80+.
+// k_ink_moe_iq_tc above decodes every weight block again for each group of 8 tokens and runs one mma per decode, so on an RTX 3090 it
+// reaches ~2 TOPS. Here a block owns a tile of 64 weight rows x 64 tokens: per 32-value block it decodes the 64 rows once into shared memory
+// (with the block's scale and Q4_K's -dmin * m), stages the 64 tokens' Q8_1 codes next to them, and each warp runs 8 mma.m16n8k32.s8 on them.
+// GU: the 64 rows are gate rows f0..f0+31 and up rows f0..f0+31 (a warp holds gate and up of the same 16 rows, so SiTU needs no exchange).
+// The float order differs from the dp4a kernels (results agree to ~1e-4 relative; ink_gguf_types_test checks it).
+// ============================================================================
+template <bool GU, int WT>
+__global__ void __launch_bounds__(128) k_ink_moe_gguf_mmq(
+    const uint8_t* __restrict__ sec4_base,
+    const InkExpertDev* __restrict__ experts,
+    InkMoeTables tb,
+    const InkQ8_1_G32* __restrict__ aq,       // GU: x quantized [M][72]; DN: h quantized [P][36]
+    const float* __restrict__ topk_w,         // DN only
+    float* __restrict__ out) {                // GU: h_f32 [P][1152]; DN: y_pair [P][2304]
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    static_assert(WT == 6 || WT == 8 || WT == 12, "decoders without a split scale (ink_iq_wfrag DUAL types need two mmas)");
+    const int ai = blockIdx.y;
+    if (ai >= *tb.nact) return;
+    const int e = tb.active[ai];
+    const InkExpertDev ex = experts[e];
+    if ((GU ? ex.gu_code : ex.dn_code) != FMT_GGUF_RAW) return;
+    const uint8_t* body = sec4_base + ex.body_off;
+    const InkGgufExpertHeader* hdr = reinterpret_cast<const InkGgufExpertHeader*>(body);
+    if ((GU ? hdr->gu_type : hdr->dn_type) != (uint32_t)WT) return;
+    constexpr int K  = GU ? kInkHidden : kInkInter;
+    constexpr int NB = K >> 5;
+    constexpr bool MIN = (WT == 12);
+    constexpr int AS = 36;   // shared row stride in bytes (32 + 4 against bank conflicts)
+    __shared__ __align__(16) uint8_t a_s[64 * AS];
+    __shared__ __align__(16) uint8_t b_s[64 * AS];
+    __shared__ float dl_s[64], dt_s[64], xd_s[64], xs_s[64];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, tig = lane & 3;
+    const size_t rb = ink_gguf_row_bytes((uint32_t)WT, K);
+    // the weight row this thread decodes (row tid / 2 of the tile, fragments tig = 2 * (tid & 1) and + 1)
+    const int dr = tid >> 1, dpart = tid & 1;
+    const uint8_t* drow;
+    if constexpr (GU) {
+        const int f = blockIdx.x * 32 + (dr & 31);
+        drow = body + sizeof(InkGgufExpertHeader) + (size_t)((dr < 32) ? f : kInkInter + f) * rb;
+    } else {
+        drow = body + ex.dn_off + (size_t)(blockIdx.x * 64 + dr) * rb;
+    }
+    // this warp's rows in the tile: GU mi 0 = gate rows wr..wr+15, mi 1 = the up rows of the same f; DN mi 0/1 = rows wr..wr+15 / +16..+31
+    const int wr = GU ? (warp & 1) * 16 : (warp & 1) * 32;
+    const int arow0 = wr, arow1 = GU ? 32 + wr : wr + 16;
+    const int wt0 = (warp >> 1) * 32;   // this warp's 32 tokens of the 64
+    const int beg = tb.off[e];
+    const int cnt = tb.cnt[e];
+    for (int k0 = 0; k0 < cnt; k0 += 64) {
+        const int n_e = min(64, cnt - k0);
+        // the token row this thread stages (token tid / 2, 16-byte half tid & 1)
+        const int sj = tid >> 1, shalf = tid & 1;
+        const bool sv = sj < n_e;
+        const InkQ8_1_G32* srow = aq + (size_t)(sv ? (GU ? tb.tok_idx[beg + k0 + sj] : beg + k0 + sj) : 0) * NB;
+        float acc[2][4][4];
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) acc[mi][ni][i] = 0.0f;
+#pragma unroll 1
+        for (int b = 0; b < NB; ++b) {
+            {   // decode 64 weight rows x 32 values of block b
+#pragma unroll
+                for (int q = 0; q < 2; ++q) {
+                    const int t4 = 2 * dpart + q;
+                    uint32_t wl, wh; float dlo, dhi, dt;
+                    ink_iq_wfrag<WT>(drow, b, t4, wl, wh, dlo, dhi, dt);
+                    *reinterpret_cast<uint32_t*>(a_s + dr * AS + 4 * t4) = wl;
+                    *reinterpret_cast<uint32_t*>(a_s + dr * AS + 16 + 4 * t4) = wh;
+                    if (dpart == 0 && q == 0) { dl_s[dr] = dlo; dt_s[dr] = dt; }
+                    (void)dhi;
+                }
+            }
+            {   // stage the tile's token codes of block b
+                const InkQ8_1_G32* xb = srow + b;
+                // InkQ8_1_G32 is 8-byte aligned and the shared rows 4-byte aligned: move the 16 bytes as two 8-byte loads and four words
+                const uint2 v0 = sv ? *reinterpret_cast<const uint2*>(xb->qs + 16 * shalf) : make_uint2(0u, 0u);
+                const uint2 v1 = sv ? *reinterpret_cast<const uint2*>(xb->qs + 16 * shalf + 8) : make_uint2(0u, 0u);
+                uint32_t* dst = reinterpret_cast<uint32_t*>(b_s + sj * AS + 16 * shalf);
+                dst[0] = v0.x; dst[1] = v0.y; dst[2] = v1.x; dst[3] = v1.y;
+                if (shalf == 0) { xd_s[sj] = sv ? xb->d : 0.0f; xs_s[sj] = sv ? xb->s : 0.0f; }
+            }
+            __syncthreads();
+            uint32_t af[2][4];
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int r = mi ? arow1 : arow0;
+                af[mi][0] = *reinterpret_cast<const uint32_t*>(a_s + (r + g) * AS + 4 * tig);
+                af[mi][1] = *reinterpret_cast<const uint32_t*>(a_s + (r + g + 8) * AS + 4 * tig);
+                af[mi][2] = *reinterpret_cast<const uint32_t*>(a_s + (r + g) * AS + 16 + 4 * tig);
+                af[mi][3] = *reinterpret_cast<const uint32_t*>(a_s + (r + g + 8) * AS + 16 + 4 * tig);
+            }
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const int tb0 = wt0 + ni * 8;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(b_s + (tb0 + g) * AS + 4 * tig);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(b_s + (tb0 + g) * AS + 16 + 4 * tig);
+                const float xd0 = xd_s[tb0 + 2 * tig], xd1 = xd_s[tb0 + 2 * tig + 1];
+                const float xs0 = MIN ? xs_s[tb0 + 2 * tig] : 0.0f, xs1 = MIN ? xs_s[tb0 + 2 * tig + 1] : 0.0f;
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    const int r = mi ? arow1 : arow0;
+                    int32_t c[4] = {0, 0, 0, 0};
+                    mma_m16n8k32_s8(c, af[mi][0], af[mi][1], af[mi][2], af[mi][3], b0, b1);
+                    const float d0 = dl_s[r + g], d1 = dl_s[r + g + 8];
+                    acc[mi][ni][0] = fmaf(d0 * xd0, (float)c[0], acc[mi][ni][0]);
+                    acc[mi][ni][1] = fmaf(d0 * xd1, (float)c[1], acc[mi][ni][1]);
+                    acc[mi][ni][2] = fmaf(d1 * xd0, (float)c[2], acc[mi][ni][2]);
+                    acc[mi][ni][3] = fmaf(d1 * xd1, (float)c[3], acc[mi][ni][3]);
+                    if constexpr (MIN) {
+                        const float t0 = dt_s[r + g], t1 = dt_s[r + g + 8];
+                        acc[mi][ni][0] = fmaf(t0, xs0, acc[mi][ni][0]);
+                        acc[mi][ni][1] = fmaf(t0, xs1, acc[mi][ni][1]);
+                        acc[mi][ni][2] = fmaf(t1, xs0, acc[mi][ni][2]);
+                        acc[mi][ni][3] = fmaf(t1, xs1, acc[mi][ni][3]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const int m = wt0 + ni * 8 + 2 * tig + c;
+                if (m >= n_e) continue;
+                const int slot = beg + k0 + m;
+#pragma unroll
+                for (int hh = 0; hh < 2; ++hh) {
+                    const int i = 2 * hh + c;
+                    if constexpr (GU) {
+                        const int f = blockIdx.x * 32 + wr + g + 8 * hh;
+                        out[(size_t)slot * kInkInter + f] = situ_f32(acc[0][ni][i] * hdr->gate_scale, acc[1][ni][i] * hdr->up_scale);
+                    } else {
+                        const int pair = tb.pairs[slot];
+                        const float wgt = hdr->dn_scale * topk_w[pair];
+                        out[(size_t)pair * kInkHidden + blockIdx.x * 64 + wr + g + 8 * hh] = acc[0][ni][i] * wgt;
+                        out[(size_t)pair * kInkHidden + blockIdx.x * 64 + wr + 16 + g + 8 * hh] = acc[1][ni][i] * wgt;
+                    }
+                }
+            }
     }
 #else
     (void)sec4_base; (void)experts; (void)tb; (void)aq; (void)topk_w; (void)out;
@@ -4484,9 +4672,13 @@ inline void launch_ink_moe_dispatch_only(
         static const int nl_tc_on = [] { const char* e = std::getenv("STRATA_INK_IQ4NL_TC"); return !(e && e[0] == '0'); }();
         const int skip_tc = (q80_tc_min > 0 && M >= q80_tc_min && ink_has_int8_tc()) ? 1 : 0;
         static const int rco_tc_on = [] { const char* e = std::getenv("STRATA_INK_IQ_TC"); return !(e && e[0] == '0'); }();   // the IQ / Q2_0 types of the GSQ-RCO files
-        static const unsigned rco_mask = [] { const char* e = std::getenv("STRATA_INK_IQ_TC_MASK"); return e ? (unsigned)std::strtoul(e, nullptr, 0) : 0x7Fu; }();
-        const int skip_q80 = skip_tc ? (1 | (nl_tc_on ? 2 : 0) | (rco_tc_on ? 4 : 0) | (int)((rco_mask & 0x7Fu) << 8)) : 0;   // bit 0: Q8_0, bit 1: IQ4_NL, bit 2: the RCO types in bits 8..14
-        if (skip_q80) k_ink_moe_q80_tc<true><<<g_gu_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+        // mask bits 0..6: the RCO types; 7: Q4_K, 8: Q5_0 (2048-token prefill chunk of a Q4_K_M file on an RTX 3090: see docs/INKLING_SM86.md)
+        static const unsigned rco_mask = [] { const char* e = std::getenv("STRATA_INK_IQ_TC_MASK"); return e ? (unsigned)std::strtoul(e, nullptr, 0) : 0x1FFu; }();
+        const int skip_q80 = skip_tc ? (1 | (nl_tc_on ? 2 : 0) | (rco_tc_on ? 4 : 0) | (int)((rco_mask & 0x1FFu) << 8)) : 0;   // bit 0: Q8_0, bit 1: IQ4_NL, bit 2: the types of the mask in bits 8..16
+        // Q8_0 experts: the tiled kernel (k_ink_moe_gguf_mmq) by default; STRATA_INK_Q80_MMQ=0 keeps k_ink_moe_q80_tc, which is bit for bit the dp4a result
+        static const bool q80_mmq = [] { const char* e = std::getenv("STRATA_INK_Q80_MMQ"); return !(e && e[0] == '0'); }();
+        if (skip_q80 && q80_mmq) k_ink_moe_gguf_mmq<true, 8><<<dim3(kInkInter / 32, max_act), 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+        else if (skip_q80) k_ink_moe_q80_tc<true><<<g_gu_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
         if (skip_q80 & 2) k_ink_moe_q80_tc<true, 20><<<g_gu_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
         if (skip_q80 & 4) {
             if (rco_mask & 1u) k_ink_moe_iq_tc<true, 16><<<g_gu_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
@@ -4495,6 +4687,9 @@ inline void launch_ink_moe_dispatch_only(
             if (rco_mask & 8u) k_ink_moe_iq_tc<true, 19><<<g_gu_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
             if (rco_mask & 16u) k_ink_moe_iq_tc<true, 21><<<g_gu_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
             if (rco_mask & 32u) k_ink_moe_iq_tc<true, 22><<<g_gu_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+            const dim3 g_gu_mmq(kInkInter / 32, max_act);
+            if (rco_mask & 128u) k_ink_moe_gguf_mmq<true, 12><<<g_gu_mmq, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+            if (rco_mask & 256u) k_ink_moe_gguf_mmq<true, 6><<<g_gu_mmq, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
         }
         static const int spec_on = [] { const char* e = std::getenv("STRATA_INK_GGUF_SPEC"); return !(e && e[0] == '0'); }();
         if (gmt == 1) {
@@ -4511,9 +4706,13 @@ inline void launch_ink_moe_dispatch_only(
         ink_moe_mark(4);
         const int nblk_h = P * (kInkInter / 32);
         k_ink_quant_q8_1_g32<<<(nblk_h + 7) / 8, 256, 0, st>>>(ws.h_f32, ws.hq_g32, P, kInkInter);
-        if (skip_q80) k_ink_moe_q80_tc<false><<<g_dn_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
+        if (skip_q80 && q80_mmq) k_ink_moe_gguf_mmq<false, 8><<<dim3(kInkHidden / 64, max_act), 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
+        else if (skip_q80) k_ink_moe_q80_tc<false><<<g_dn_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
         if (skip_q80 & 2) k_ink_moe_q80_tc<false, 20><<<g_dn_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
         if ((skip_q80 & 4) && (rco_mask & 64u)) k_ink_moe_iq_tc<false, 42><<<g_dn_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
+        const dim3 g_dn_mmq(kInkHidden / 64, max_act);
+        if ((skip_q80 & 4) && (rco_mask & 128u)) k_ink_moe_gguf_mmq<false, 12><<<g_dn_mmq, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
+        if ((skip_q80 & 4) && (rco_mask & 256u)) k_ink_moe_gguf_mmq<false, 6><<<g_dn_mmq, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
         if (gmt == 1) {
             launch_dn_gguf_spec<1>(g_dn, st, spec_on ? info.gguf_dn_t : 0u, sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
         } else if (gmt == 2) {

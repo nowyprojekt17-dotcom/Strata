@@ -225,8 +225,7 @@ static int run_type(int t, int K, const Tabs& T, std::mt19937& rng) {
 
 // The tensor-core prefill kernels against the dp4a kernels on one synthetic expert: 40 tokens routed to expert 0, random weights of the type, random activations.
 // GU: k_ink_moe_gu_gguf_dp4a<16> against k_ink_moe_iq_tc<true, WT>; DN: k_ink_moe_dn_gguf_dp4a<16> against k_ink_moe_iq_tc<false, 42> / k_ink_moe_q80_tc<false, 20>.
-static int run_tc_test(int wt, bool gu, std::mt19937& rng) {
-    const int P = 40;
+static int run_tc_test(int wt, bool gu, std::mt19937& rng, int P = 40) {
     const int Kg = kInkHidden, Kd = kInkInter;
     const uint32_t gu_type = gu ? (uint32_t)wt : 21u, dn_type = gu ? 20u : (uint32_t)wt;
     const size_t rb_gu = ink_gguf_row_bytes(gu_type, Kg), rb_dn = ink_gguf_row_bytes(dn_type, Kd);
@@ -237,13 +236,18 @@ static int run_tc_test(int wt, bool gu, std::mt19937& rng) {
     std::uniform_real_distribution<float> dsc(0.002f, 0.05f);
     auto fix_scales = [&](size_t start, size_t rows, size_t rb, int type) {
         const int be = (type == 42) ? 64 : ((type == 20 || type == 8) ? 32 : 256);
-        const size_t bb = (type == 42 || type == 20) ? 18 : (type == 16 ? 66 : type == 17 ? 74 : type == 22 ? 82 : type == 21 ? 110 : type == 19 ? 50 : type == 18 ? 98 : 34);
+        const size_t bb = (type == 42 || type == 20) ? 18 : (type == 16 ? 66 : type == 17 ? 74 : type == 22 ? 82 : type == 21 ? 110 : type == 19 ? 50 : type == 18 ? 98
+                        : type == 12 ? 144 : type == 6 ? 22 : 34);
         for (size_t r = 0; r < rows; ++r)
             for (size_t i = 0; i < rb / bb; ++i) {
                 float s = dsc(rng);
                 if (type == 42 && (rng() & 1)) s = -s;
                 const uint16_t h = f16_bits(s);
                 std::memcpy(&body[start + r * rb + i * bb], &h, 2);
+                if (type == 12) {   // Q4_K's dmin, the second half
+                    const uint16_t hm = f16_bits(dsc(rng));
+                    std::memcpy(&body[start + r * rb + i * bb + 2], &hm, 2);
+                }
             }
         (void)be;
     };
@@ -293,13 +297,18 @@ static int run_tc_test(int wt, bool gu, std::mt19937& rng) {
             case 18: k_ink_moe_iq_tc<true, 18><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
             case 19: k_ink_moe_iq_tc<true, 19><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
             case 21: k_ink_moe_iq_tc<true, 21><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
+            case 12: k_ink_moe_gguf_mmq<true, 12><<<dim3(kInkInter / 32, 1), 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
+            case 6:  k_ink_moe_gguf_mmq<true, 6><<<dim3(kInkInter / 32, 1), 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
+            case 8:  k_ink_moe_gguf_mmq<true, 8><<<dim3(kInkInter / 32, 1), 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
             default: k_ink_moe_iq_tc<true, 22><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
         }
     } else {
         k_ink_moe_dn_gguf_dp4a<16><<<dim3(kInkHidden / 4, 1), 128>>>(d_body, d_ex, tb, d_xq, d_x, d_w, d_a, 0);
         const dim3 g(kInkHidden / 64, 1);
-        if (wt == 42) k_ink_moe_iq_tc<false, 42><<<g, 128>>>(d_body, d_ex, tb, d_xq, d_w, d_b);
-        else          k_ink_moe_q80_tc<false, 20><<<g, 128>>>(d_body, d_ex, tb, d_xq, d_w, d_b);
+        if (wt == 42)     k_ink_moe_iq_tc<false, 42><<<g, 128>>>(d_body, d_ex, tb, d_xq, d_w, d_b);
+        else if (wt == 6) k_ink_moe_gguf_mmq<false, 6><<<dim3(kInkHidden / 64, 1), 128>>>(d_body, d_ex, tb, d_xq, d_w, d_b);
+        else if (wt == 8) k_ink_moe_gguf_mmq<false, 8><<<dim3(kInkHidden / 64, 1), 128>>>(d_body, d_ex, tb, d_xq, d_w, d_b);
+        else              k_ink_moe_q80_tc<false, 20><<<g, 128>>>(d_body, d_ex, tb, d_xq, d_w, d_b);
     }
     INK_CK(cudaGetLastError());
     INK_CK(cudaDeviceSynchronize());
@@ -397,6 +406,15 @@ int main(int argc, char** argv) {
     for (int t : {16, 17, 18, 19, 21, 22}) fails += run_tc_test(t, true, rng);
     fails += run_tc_test(42, false, rng);
     fails += run_tc_test(20, false, rng);
+    // Q4_K gate/up and Q5_0 down: the Q4_K_M files (Q4_K needs K % 256 == 0, so it is a gate/up type only for this model)
+    // (k_ink_moe_gguf_mmq: 40 tokens = one partial tile, 150 = two full tiles and a partial one)
+    for (int P : {40, 150}) {
+        fails += run_tc_test(12, true, rng, P);
+        fails += run_tc_test(6, true, rng, P);
+        fails += run_tc_test(6, false, rng, P);
+        fails += run_tc_test(8, true, rng, P);
+        fails += run_tc_test(8, false, rng, P);
+    }
     if (fails == 0) std::printf("ALL GGUF TYPE ROW-DOT TESTS PASSED\n");
     else            std::printf("FAILED: %d\n", fails);
     return fails ? 1 : 0;
