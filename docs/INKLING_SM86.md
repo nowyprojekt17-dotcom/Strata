@@ -36,3 +36,24 @@ Switches: `STRATA_INK_IQ_TC_MASK` bit 7 = Q4_K, bit 8 = Q5_0 (default on); `STRA
 `k_ink_moe_q80_tc` for Q8_0 experts.
 
 Not measured yet: other GGUF quants (UD-Q4_K_XL, Q5_K_M, Q6_K), other cards, and the RTX 3090 with DSpark on.
+
+## Decode attention for int8-K KV (K8V4, K8V8)
+
+Before: `k_ink_flash_gqa_splitk` gives each key to a warp and reduces three dot products with shuffles. With K8V4 KV
+at 120K context it read the cache at about 200 GB/s (one global visit: 1.0 ms; 8 of them per token).
+
+Now: `rtx3090::k_ink_attn_decode_k8` (`ink_rtx3090_attn.cuh`) gives each key to a thread: it loads the K row with
+16-byte loads, computes the three GQA scores with dp4a against Q split into two int8 parts (Q keeps ~15 bits), the
+block runs the online softmax per 128-key tile and the V tile goes through shared memory, one channel per thread.
+Same partials and the same merge kernel; one decode row of a global visit gets 128 splits instead of 32.
+
+| decode, k8v4, `--draft off`, nsys with graph nodes | old | new |
+|---|---:|---:|
+| one global visit at 120K keys | 1,011 us | **434 us** |
+| one SWA visit (1,024 keys) | 19.2 us | **11.2 us** |
+| attention per token at 120K | 8.9 ms | **3.9 ms** |
+| tokens in the same 8 s window at 120K (traced) | 298 | **350 (+17%)** |
+
+Checks: `ink_rtx3090_attn_test` (324 cases, M 1-4, global and SWA, K8V4 and K8V8, 8-32 splits) agrees with the
+old kernel within 2.7e-4 of the output's RMS; a greedy 80-token continuation matches the old kernel for 23 tokens
+and then takes another near-tie word. Switch: `STRATA_INK_3090_ATTN=0` keeps the old kernel (default on for sm_86).

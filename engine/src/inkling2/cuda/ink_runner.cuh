@@ -8,6 +8,7 @@
 #include "ink_attn_shared.cuh"   // opt-in STRATA_INK_VERIFY_SHARED_KV: one KV read per verify step
 #include "ink_attn_tc.cuh"       // fast-only STRATA_INK_SM120_TC_ATTN: tensor-core split-K decode attention of the global visits
 #include "ink_attn_probe.cuh"   // debug only (STRATA_INK_ATTN_PROBE), no effect unless that env var is set
+#include "ink_rtx3090_attn.cuh"     // sm_86 default (STRATA_INK_3090_ATTN): one-key-per-thread split-K decode attention for int8-K KV
 #include "ink_cuda.cuh"
 #include "ink_dflash2_path.cuh"
 #include "ink_hybrid.cuh"
@@ -2531,6 +2532,7 @@ struct InkCudaRunner {
     float *d_taps_compact[4] = {};    // [tree_cap, 2304] compacted accepted-path taps for DSpark
     float *d_ctrl_cat = nullptr, *d_ctrl_gate = nullptr, *d_ctrl_gain = nullptr, *d_ctrl_forget = nullptr;
     float *d_attn_pm = nullptr, *d_attn_pl = nullptr, *d_attn_po = nullptr;  // Split-K FlashDecoding buffers
+    size_t attn_sp_cap = 0;                // splits per head those buffers hold (rtx3090 decode attention uses up to 128 for one row)
     static constexpr int kInkPfKvTile = 2048;  // Fixed O(1)-VRAM KV tile (~114 MiB forever, fixes #6609 & #6605!)
     __nv_bfloat16 *d_pf_q = nullptr, *d_pf_k = nullptr, *d_pf_v = nullptr, *d_pf_p = nullptr;  // TC prefill attention
     float *d_pf_s = nullptr, *d_pf_o = nullptr, *d_pf_ot = nullptr, *d_pf_m = nullptr, *d_pf_l = nullptr;
@@ -3152,6 +3154,7 @@ struct InkCudaRunner {
         const size_t MB = (size_t)max_batch;
         const size_t sp_cap = std::max<size_t>(std::max<size_t>((size_t)kInkAttnMaxSplits, (size_t)tree_cap * kInkAttnMaxSplits),   // #6671: a tree uses the M == 1 split count
                                                sm120_cfg(m.primary_gpu).tc_attn ? (size_t)tree_cap * (size_t)(tcattn::splits_dev(m.primary_gpu) + 1) : (size_t)0);   // TC_ATTN: the card's slices + the verify tail per head (85 on a 5090, 18 on a 5060 Ti)
+        attn_sp_cap = sp_cap;
         const size_t x_bf16_elems = m.all_sf4_vram
             ? std::max<size_t>(MB * (size_t)(3 * kInkHidden), 256ull * kInkDsparkInter)
             : (MB * (size_t)std::max(kInkDsparkInter, std::max(kInkQDim, kInkHidden)));
@@ -5123,6 +5126,7 @@ struct InkCudaRunner {
                 // #6671: a verify tree uses the one-token step's split count, so row m is the value the step at that position gives (the key split, the
                 // warp walk and the merge are the same; only the count differed: 8 for M > 1 against 16 / 32 for M == 1)
                 const int n_sp = (M == 1 || mode == 2) ? (is_swa ? 16 : kInkAttnMaxSplits) : kInkAttnSplits;
+                int n_sp_m = n_sp;   // what the merge reads (the rtx3090 kernel may use more)
                 dim3 gsp(kInkKVHeads, n_sp, M);
                 // fast only (STRATA_INK_SM120_TC_ATTN): tensor-core split-K for the global visits; falls back to the old kernels for K8V8 / K8V4 KV, SWA visits and prefill chunks
                 bool tc_done = false;
@@ -5140,6 +5144,11 @@ struct InkCudaRunner {
                         kv_desc[visit], nullptr, slot0, d_pos,
                         d_k, d_v, d_tree_anc32, d_tree_dep,
                         p0_val, d_attn_pm, d_attn_pl, d_attn_po, M, n_sp);
+                } else if (mode == 0 && rtx3090::attn_on() && rtx3090::attn_fits(kv_desc[visit])) {
+                    // int8-K KV in VRAM: one key per thread instead of one per warp (ink_rtx3090_attn.cuh), same partials for the merge below
+                    // one row of a global visit: 128 splits (measured 2.2x the old kernel at 120K keys, 1.8x with its 32)
+                    if (M == 1 && !is_swa && attn_sp_cap >= 128) n_sp_m = 128;
+                    rtx3090::launch_attn_decode(st, d_q, d_rel_table, d_sinks, kv_desc[visit], slot0, d_pos, d_attn_pm, d_attn_pl, d_attn_po, M, n_sp_m);
                 } else {
                     // opt-in (STRATA_INK_VERIFY_SHARED_KV, off by default; LCTX, f-lctx 1cb531beb): a global-visit verify step reads each KV cell once for a group of rows; bit-identical partials
                     if (!(mode == 2 && ink_launch_splitk_shared(st, d_q, d_rel_table, d_sinks, kv_desc[visit], slot0, d_pos, d_k, d_v,
@@ -5158,10 +5167,10 @@ struct InkCudaRunner {
                 } else if (want_wo_h2) {
                     rtx5090::k_ink_flash_gqa_merge_h2<<<gr, 128, 0, st>>>(
                         d_attn_pm, d_attn_pl, d_attn_po, d_gate_attn, d_attn_out,
-                        reinterpret_cast<__half2*>(d_x_bf16), M, n_sp);
+                        reinterpret_cast<__half2*>(d_x_bf16), M, n_sp_m);
                     wo_h2_ready = true;
                 } else {
-                    k_ink_flash_gqa_merge<<<gr, 128, 0, st>>>(d_attn_pm, d_attn_pl, d_attn_po, d_gate_attn, d_attn_out, M, n_sp);
+                    k_ink_flash_gqa_merge<<<gr, 128, 0, st>>>(d_attn_pm, d_attn_pl, d_attn_po, d_gate_attn, d_attn_out, M, n_sp_m);
                 }
               }
             } else if (use_rtx_pf_attn) {
