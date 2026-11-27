@@ -89,3 +89,10 @@ memory. The 1,024-row matrices ran on 32 CTAs before (32 of 82 SMs).
 `ink_rtx3090_dense_test`: within 1.5e-6 of the RMS of `k_ink_gemm_q8f<1>` on the four trunk shapes. A decode step
 no longer gives the same bits as the same token in a prefill chunk (another float order). Switch:
 `STRATA_INK_3090_DENSE=0`.
+
+## The head as Q8_ROW
+
+`STRATA_INK_GGUF_HEAD_Q8` (default on in this fork) makes the GGUF loader store `output.weight` as Q8_ROW (per-row
+int8, the compact mode's layout) instead of BF16: 0.46 GB read per token instead of 0.92 GB. In a 4K-context decode
+trace the head kernel takes 0.60 ms a token (`k_ink_q8row_unembed_dp4a`) against 1.14 ms (`k_ink_gemv_multi_bf16`).
+A greedy 80-token continuation is token-identical to the BF16 head. `=0` keeps the BF16 head.

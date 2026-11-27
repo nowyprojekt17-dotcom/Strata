@@ -684,7 +684,10 @@ struct GgufAdapter {
             return false;
         }
         if (!copy_vec_f32("token_embd_norm.weight", "model.llm.embed_norm.weight", {D})) return false;
-        if (compact_trunk) {
+        // STRATA_INK_GGUF_HEAD_Q8 (default on in this fork): the head as Q8_ROW even outside compact mode. Decode reads it once per token, and the
+        // BF16 copy is 0.92 GB (1.14 ms a token on an RTX 3090); per-row int8 halves that. =0 keeps the BF16 head.
+        static const bool head_q8 = [] { const char* e = std::getenv("STRATA_INK_GGUF_HEAD_Q8"); return !(e && e[0] == '0'); }();
+        if (compact_trunk || head_q8) {
             // unembed -> FMT_Q8ROW (rows past the unpadded vocab are zero), the layout the runner's Q8_ROW unembed and argmax kernels read
             const int64_t n_src = std::min<int64_t>(c.vocab_padded, c.vocab_unpadded);
             const int64_t n_pad = (static_cast<int64_t>(c.vocab_unpadded) + 3) & ~static_cast<int64_t>(3);
