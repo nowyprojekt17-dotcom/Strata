@@ -8,7 +8,8 @@
 #include "ink_attn_shared.cuh"   // opt-in STRATA_INK_VERIFY_SHARED_KV: one KV read per verify step
 #include "ink_attn_tc.cuh"       // fast-only STRATA_INK_SM120_TC_ATTN: tensor-core split-K decode attention of the global visits
 #include "ink_attn_probe.cuh"   // debug only (STRATA_INK_ATTN_PROBE), no effect unless that env var is set
-#include "ink_rtx3090_attn.cuh"     // sm_86 default (STRATA_INK_3090_ATTN): one-key-per-thread split-K decode attention for int8-K KV
+#include "ink_rtx3090_attn.cuh"
+#include "ink_rtx3090_dense.cuh"    // sm_86 default (STRATA_INK_3090_DENSE): split-K one-token kernel for the Q8_0 trunk matrices     // sm_86 default (STRATA_INK_3090_ATTN): one-key-per-thread split-K decode attention for int8-K KV
 #include "ink_cuda.cuh"
 #include "ink_dflash2_path.cuh"
 #include "ink_hybrid.cuh"
@@ -3998,6 +3999,10 @@ struct InkCudaRunner {
         const int total_warps = nMT * 8 * nKB;
         k_ink_quant_x_q8f<<<(total_warps + 7) / 8, 256, 0, st>>>(X, d_xq8, d_xs8, M, K, nMT);
         const int row_tiles = mp.cumN[mp.count] / 16;
+        if (M == 1 && K <= rtx3090::kQ8fM1MaxK && rtx3090::dense_on()) {   // one token: a CTA per row tile, its 8 warps split K
+            rtx3090::k_ink_gemm_q8f_m1<<<row_tiles, 32 * rtx3090::kQ8fM1Warps, 0, st>>>(mp, d_xq8, d_xs8, K);
+            return;
+        }
         const int gx = (row_tiles + 1) / 2;
         // token tiles per warp: as many as fit, but split the tokens over more CTAs when the matrices are short of row tiles
         // (the output projection has 144) so that about 1500 warps are in flight; the result does not depend on this choice

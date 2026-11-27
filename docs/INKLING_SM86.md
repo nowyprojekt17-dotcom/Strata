@@ -75,3 +75,17 @@ words (funnel-shifted when the block starts 2 bytes off). The token's Q8_1 activ
 
 `ink_gguf_types_test`: the new kernels agree with dp4a<1> within 3.6e-5 of the RMS (same Q8_1 codes, another
 summation order). Switch: `STRATA_INK_3090_MOE_DEC=0` keeps the old kernels.
+
+## One-token kernel for the Q8_0 trunk matrices
+
+`rtx3090::k_ink_gemm_q8f_m1` (`ink_rtx3090_dense.cuh`) replaces `k_ink_gemm_q8f<1>` for M = 1: a CTA per 16-row
+tile, 8 warps split the K blocks and issue all their loads before the first mma, partial sums added in shared
+memory. The 1,024-row matrices ran on 32 CTAs before (32 of 82 SMs).
+
+| `--bench` decode after 4,096 tokens | old | new |
+|---|---:|---:|
+| tok/s | 74.8 | **82.0** |
+
+`ink_rtx3090_dense_test`: within 1.5e-6 of the RMS of `k_ink_gemm_q8f<1>` on the four trunk shapes. A decode step
+no longer gives the same bits as the same token in a prefill chunk (another float order). Switch:
+`STRATA_INK_3090_DENSE=0`.
