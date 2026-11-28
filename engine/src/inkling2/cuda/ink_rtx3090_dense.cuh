@@ -21,6 +21,12 @@ inline bool dense_on() {
     return on;
 }
 
+// the attention projections grouped by input and format (ink_runner.cuh linear_grouped); STRATA_INK_3090_GROUP=0 keeps the old lists
+inline bool group_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_INK_3090_GROUP"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
 constexpr int kQ8fM1Warps = 8;
 constexpr int kQ8fM1MaxK = 32 * kQ8fM1Warps * 12;   // 12 blocks per warp at most (MAXPER below)
 

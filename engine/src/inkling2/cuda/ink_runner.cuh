@@ -4094,6 +4094,30 @@ struct InkCudaRunner {
         for (int i = 0; i < count; ++i) linear_cached(names[i], X, Ys[i], M, x_cached, exact_fp32_x);
     }
 
+    // The projections of a visit grouped by (input pointer, weight format, K): each group is one linear_multi. linear_multi fuses only a list
+    // whose formats all match, and a GGUF attention block mixes Q8_0 (Q, gate, K, V) with BF16 (R, sink): the old lists then fell back to one
+    // launch (and one activation quantization) per matrix. Every row is computed by the same kernel either way, so the result is the same.
+    void linear_grouped(const std::string* names, const float* const* Xs, float* const* Ys, int n, int M, bool exact_fp32_x = false) {
+        bool done[8] = {};
+        for (int i = 0; i < n; ++i) {
+            if (done[i]) continue;
+            const auto& ti = m.tinfo(names[i]);
+            std::string gn[5];
+            float* gy[5];
+            int cnt = 0;
+            for (int j = i; j < n && cnt < 5; ++j) {
+                if (done[j] || Xs[j] != Xs[i]) continue;
+                const auto& tj = m.tinfo(names[j]);
+                if (tj.fmt != ti.fmt || tj.cols() != ti.cols()) continue;
+                gn[cnt] = names[j];
+                gy[cnt] = Ys[j];
+                ++cnt;
+                done[j] = true;
+            }
+            linear_multi(gn, gy, cnt, Xs[i], M, exact_fp32_x);
+        }
+    }
+
     void linear(const std::string& tname, const float* X, float* Y, int M, int N_override = 0, bool reuse_x_bf16 = false, bool exact_fp32_x = false) {
         const auto& ti = m.tinfo(tname);
         const int N = N_override > 0 ? N_override : (int)ti.rows();
@@ -4824,6 +4848,15 @@ struct InkCudaRunner {
         }
         if (qkv_fp8_done) {
             // handled via RTX 5090 FP8 engine
+        } else if ((M <= 16 || q8f_dense) && rtx3090::group_on()) {
+            // sm_86: grouped by input and format (see linear_grouped); in_k / in_v may equal in_q even when share_qkv is false
+            const std::string names[6] = {
+                p + ".attn.wq_du.weight", p + ".attn.gate_attn.weight", p + ".attn.wk_dv.weight", p + ".attn.wv_dv.weight",
+                p + ".attn.wr_du.weight", p + ".attn.attn_sink_proj.weight"
+            };
+            const float* xs[6] = { in_q, in_q, share_qkv ? in_q : in_k, share_qkv ? in_q : in_v, in_q, in_q };
+            float* ys[6] = { d_q, d_gate_attn, d_k_raw, d_v_raw, d_r, d_sinks };
+            linear_grouped(names, xs, ys, 6, M, exact_x);
         } else if ((M <= 16 || q8f_dense) && share_qkv) {
             const std::string names[5] = {
                 p + ".attn.wq_du.weight", p + ".attn.wr_du.weight", p + ".attn.gate_attn.weight",

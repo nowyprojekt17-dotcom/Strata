@@ -112,3 +112,20 @@ checks it within 7e-7 of the RMS. Switch: `STRATA_INK_3090_DENSE=0` (with the Q8
 | 4,096-token prompt | 88.5 tok/s |
 | 32,768-token prompt | 80.5 tok/s |
 | 120,000-token prompt | 66.2 tok/s |
+
+## Attention projections grouped by input and format
+
+A GGUF attention block mixes Q8_0 (Q, gate, K, V) with BF16 (R, sink); `linear_multi` fuses a list only when every
+format matches, so the old lists fell back to one launch (and one activation quantization) per matrix.
+`linear_grouped` (`ink_runner.cuh`) groups the six projections by input pointer, format and K and runs each group
+as one `linear_multi`. Each row is still computed by the same kernel: a greedy 200-token continuation is
+token-identical with the switch on and off.
+
+| decode after 4K tokens | old | grouped |
+|---|---:|---:|
+| kernels per token | 1,462 | 1,238 |
+| Q8_0 GEMV calls per token | 240 | 152 |
+| BF16 GEMV time per token | 0.68 ms | 0.46 ms |
+| `--bench` tok/s (A/B in one sitting) | 84.9 | **89.1** |
+
+Switch: `STRATA_INK_3090_GROUP=0`.
