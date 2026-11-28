@@ -147,3 +147,28 @@ computed, so use it with `--draft off`.
 
 The quality cost is large: a greedy continuation drifts into repetition after a few words. It stays an experiment
 (for example as a fast drafter or for a model fine-tuned to two passes), not a serving mode.
+
+## State on 2026-11-28 and leads to check next
+
+Default build of this branch, `--bench --kv k8v4 --draft off`: decode about 89-93 tok/s after 4K tokens, 80.5 after
+32K, 66.2 after 120K; prefill of 120K tokens 114 s. The owner considers ~93 tok/s a good result; the work stops here.
+
+Leads, from a read-only review of the code and the 4K decode trace (GPT-6.2-Astra, max effort), with its
+estimates of the time saved per token at 4K (about 11.3 ms a token now):
+
+| Lead | Expected saving | Effort | Quality | Where |
+|---|---:|---|---|---|
+| `--turbo-max` (router tail skip, already in the engine) | 0.3-0.55 ms; measured +6% on random bench tokens | none | small drift (KL 0.013-0.026 per INKLING_TURBO.md) | `ink_tail_skip.cuh`; check on real text with `--tail-kl` |
+| Greedy pick on the GPU instead of copying 200,058 logits and scanning them on the CPU | 0.15-0.35 ms | ~half a day | none (same softcap and tie rule) | `ink_main.cpp` ~302-325, `ink_cuda_backend.cu` ~1332-1350; the trace shows ~0.37 ms idle after the logits copy |
+| 4-bit trunk (signed Q4, one FP16 scale per 32 columns, same mma fragment order, nibbles unpacked to int8 before `mma.m16n8k32.s8`) | 0.45-0.9 ms (Q6: 0.2-0.5) | 2-3 days | moderate | `ink_q8f_pack.h`, `ink_gguf_loader.h` ~601, `k_ink_gemm_q8f_m1` |
+| Experts: skip the 128-expert counting sort for one token (blockIdx.y = route rank), aligned payload/scale planes for Q5_0 / Q8_0 down, interleaved gate/up | up to ~1 ms at 80% bandwidth | 1-5 days | none | `ink_moe_cuda.cuh` ~383, `ink_rtx3090_moe_dec.cuh` |
+| Loop controllers: the two depth-mix/concat kernels (`k_ink_attn_res_3x_cat_rms`, `k_ink_mlp_res_cat_rms`, 0.43 ms) the way `k_ink_attn_res_mix_m1` was done; rel-bias table inside `post_qkv` | 0.12-0.3 ms | ~2 days | none | `ink_kernels.cuh` ~554, ~674; `ink_attn.cuh` ~296 |
+| Attention merge writes the Q8 fragments of the output projection (removes 48 quantize launches) | ~0.1 ms | ~half a day | none | `ink_rtx3090_attn.cuh` merge, `k_ink_quant_x_q8f` |
+| One int8 part for Q in decode attention | 0.2-0.8 ms at 120K | ~half a day | small | `ink_rtx3090_attn.cuh` (drop `s_ql`) |
+| DSpark | +21% on the release engine; unknown here | a few hours to measure | none | needs `dspark-Inkling-2-Mini-Q8_0_Old.gguf` or `mtp.safetensors` and `STRATA_INK_DRAFTER=dspark`; verify (M>1) does not use the one-token kernels: try `STRATA_INK_GGUF_MT=1` |
+| Persistent whole-step megakernel | 0-1 ms, may lose | weeks | risk | not recommended: only ~0.5 ms of idle lies inside the graph |
+
+Tried and dropped: quantizing X inside the Q8_0 GEMV (every CTA redid the whole vector), 256-thread and
+prefetching variants of the decode attention kernel, two passes of the looped core as a serving mode (see above).
+Tools in `E:/AI/src/ink3090-work/tools/` (local, not in the repo): `per_token.py` (per-token kernel table of an nsys
+SQLite export; assumes 48 visits per token), `detok.py` (token ids to text), `kern_window.py`.
