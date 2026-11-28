@@ -670,6 +670,18 @@ public:
         for (;;) {
             runner_ = std::make_unique<strata::ink::InkCudaRunner>(model_);
             runner_->use_cuda_graph = vf_graph_ok && !model_.ep2_active && !model_.ls_active;
+            // STRATA_INK_3090_PASSES=1|2 (off by default): the looped core (layers 6..17) runs that many passes instead of 3, for the whole run
+            // (prefill and decode), CUDA graphs included. It changes the model's answers; the drafter's tap (visit 41) is not computed, so use
+            // --draft off with it.
+            if (const char* pe = std::getenv("STRATA_INK_3090_PASSES"); pe && *pe) {
+                const int np = std::atoi(pe);
+                if (np >= 1 && np < model_.man.c.num_passes) {
+                    runner_->max_passes_override = np;
+                    runner_->passes_fixed = true;
+                    std::fprintf(stderr, "[InkCUDA] STRATA_INK_3090_PASSES=%d: the looped core runs %d of %d passes (%d of %d visits per token); answers differ, use --draft off\n",
+                                 np, np, model_.man.c.num_passes, 6 + 12 * np + 6, 6 + 12 * model_.man.c.num_passes + 6);
+                }
+            }
             if (const char* ng = std::getenv("STRATA_INK_NO_GRAPH"); ng && ng[0] == '1' && runner_->use_cuda_graph) {
                 // diagnostic: launch every kernel of a step eagerly, as the layer-split / EP2 paths always do
                 runner_->use_cuda_graph = false;

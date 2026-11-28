@@ -129,3 +129,21 @@ token-identical with the switch on and off.
 | `--bench` tok/s (A/B in one sitting) | 84.9 | **89.1** |
 
 Switch: `STRATA_INK_3090_GROUP=0`.
+
+## Two passes of the looped core (opt-in, changes the model)
+
+`STRATA_INK_3090_PASSES=2` (off by default) runs layers 6..17 twice instead of three times for the whole run
+(36 of 48 visits per token), with CUDA graphs: the runner's existing early-exit override, now set once at start-up
+(`passes_fixed`) so the decode and verify graphs may be captured with it. The drafter's tap (visit 41) is not
+computed, so use it with `--draft off`.
+
+| `--bench` 4K, k8v4 | 3 passes | 2 passes |
+|---|---:|---:|
+| decode | 93.0 tok/s | **124.0 tok/s** |
+| prefill | 1,822 tok/s | 2,476 tok/s |
+| `--kld-eval` vs Q8_0 logits (2,048 tokens): mean KLD | 0.012 | **0.811** |
+| top-1 agreement | 96.4% | 65.7% |
+| PPL | 6.27 | 12.50 |
+
+The quality cost is large: a greedy continuation drifts into repetition after a few words. It stays an experiment
+(for example as a fast drafter or for a model fine-tuned to two passes), not a serving mode.
