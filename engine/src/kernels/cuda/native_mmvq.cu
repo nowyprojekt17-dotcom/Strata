@@ -4100,8 +4100,25 @@ constexpr IlRows58 kIlRows58_70[] = {   // V100-SXM2-16GB (200W/1020MHz, two run
     {14, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q6_K
     {11, {{0, 1, 2, 1, 1}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}, {1, 2, 1, 1, 1}}},   // Q3_K
 };
+// RTX 3090 (sm_86, 82 SMs; il_cc's 861 = a cc 8.6 card with 80+ SMs): mmvq_il_parity --bench, MMVQ_IL_ONLY="q4 " (the
+// Qwen4-35B-A3B shapes: 2048x8192 / 2048x4096 / 4096x2048 and the Q6_K head 2048x248320), three runs merged by the worst
+// il/native ratio over runs and shapes, the same 3% rule.  Q3_K was not measured (0).  The head gains most: 2 columns
+// 771 -> 571 us, 6 columns 1502 -> 843 us.  STRATA_MMVQ_IL_861=0 gives the card the A4000's sm_86 tables again.
+constexpr IlRows kIlRows_861[] = {
+    {23, {{0, 0, 0, 2, 2}, {0, 2, 0, 1, 1}, {0, 0, 4, 1, 1}}},   // IQ4_XS
+    {12, {{0, 0, 0, 0, 0}, {0, 0, 0, 2, 2}, {0, 0, 0, 1, 1}}},   // Q4_K
+    {13, {{0, 0, 0, 0, 0}, {0, 0, 1, 1, 1}, {0, 2, 2, 2, 2}}},   // Q5_K
+    {14, {{0, 0, 0, 0, 2}, {0, 1, 1, 1, 4}, {0, 0, 0, 0, 4}}},   // Q6_K
+};
+constexpr IlRows58 kIlRows58_861[] = {   // rows 4 runs as 2 at 5+ columns
+    {23, {{0, 4, 4, 4, 4}, {0, 2, 2, 4, 4}, {0, 2, 2, 2, 2}, {0, 4, 1, 1, 1}}},   // IQ4_XS
+    {12, {{0, 0, 1, 4, 4}, {0, 0, 0, 2, 2}, {0, 2, 2, 4, 4}, {0, 1, 2, 2, 2}}},   // Q4_K
+    {13, {{0, 4, 2, 4, 4}, {0, 0, 1, 2, 2}, {0, 0, 2, 2, 2}, {0, 1, 1, 2, 2}}},   // Q5_K
+    {14, {{0, 4, 4, 4, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q6_K
+};
 struct Il58Arch { int cc; const IlRows58* t; size_t n; };
 constexpr Il58Arch kIl58Arch[] = {
+    {861, kIlRows58_861, sizeof(kIlRows58_861) / sizeof(IlRows58)},
     {70, kIlRows58_70, sizeof(kIlRows58_70) / sizeof(IlRows58)},
     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
     {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
@@ -4111,6 +4128,10 @@ constexpr Il58Arch kIl58Arch[] = {
 struct Il1Rows { int type; uint8_t r[5]; };
 constexpr Il1Rows kIl1Rows_86[] = {
     {11, {0, 1, 1, 1, 1}},   // Q3_K: 2560x10240 60 -> 43 us, 6144x2560 30 -> 26 us on the A4000
+};
+constexpr Il1Rows kIl1Rows_861[] = {   // RTX 3090, as kIlRows_861: the head 636 -> 503 us at one column
+    {23, {0, 0, 0, 2, 2}},   // IQ4_XS
+    {14, {0, 0, 0, 0, 2}},   // Q6_K
 };
 // Ada (sm_89): the RTX 4070 and the RTX 4080 runs gave the same one-column row (only Q3_K takes the interleaved kernel)
 constexpr Il1Rows kIl1Rows_89[] = {
@@ -4140,6 +4161,7 @@ constexpr Il1Arch kIl1Arch[] = {
     {80, kIl1Rows_80, sizeof(kIl1Rows_80) / sizeof(Il1Rows)},
     {61, kIl1Rows_61, sizeof(kIl1Rows_61) / sizeof(Il1Rows)},
     {86, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},
+    {861, kIl1Rows_861, sizeof(kIl1Rows_861) / sizeof(Il1Rows)},   // RTX 3090
     {89, kIl1Rows_89, sizeof(kIl1Rows_89) / sizeof(Il1Rows)},   // Ada: the RTX 4070 and 4080 agree
 };
 bool il_env_on(const char* name) {
@@ -4164,6 +4186,7 @@ constexpr IlArch kIlArch[] = {
     {70, kIlRows_70, sizeof(kIlRows_70) / sizeof(IlRows)},   // Volta: PR 1401, measured on a V100-SXM2
     {80, kIlRows_80, sizeof(kIlRows_80) / sizeof(IlRows)},   // sm_80: measured on a CMP 170HX
     {86, kIlRows_86, sizeof(kIlRows_86) / sizeof(IlRows)},   // 143-dense: RTX A4000 with the real shapes (Q3_K added)
+    {861, kIlRows_861, sizeof(kIlRows_861) / sizeof(IlRows)},   // RTX 3090 (82 SMs) with Qwen4's shapes
     {89, kIlRows_89, sizeof(kIlRows_89) / sizeof(IlRows)},   // Ada: the cells where an RTX 4070 and an RTX 4080 agree
     // 147-verify: RTX PRO 5000 Blackwell (110 SMs).  Only 12.0 cards with 80+ SMs (il_cc's 1201) take it: the shared table
     // was measured on an RTX 5070 (48 SMs) and stays that card's
@@ -4251,6 +4274,11 @@ int il_cc() {
         int sms = 0;
         if (cc[dev] == 120 && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms >= 80)
             cc[dev] = 1201;
+        // the same for an 8.6 card with 80+ SMs (RTX 3090 / 3090 Ti / 3080 Ti, A6000): 861 and kIlRows_861; the A4000's
+        // 48 SMs keep 86.  STRATA_MMVQ_IL_861=0 keeps 86 for every card (A/B)
+        if (cc[dev] == 86 && il_env_on("STRATA_MMVQ_IL_861") &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms >= 80)
+            cc[dev] = 861;
         // STRATA_MMVQ_IL_SM80=0: an sm_80 card takes the shared table as before kIlRows_80 (A/B)
         if (cc[dev] == 80 && !strata::sm80_default_on(std::getenv("STRATA_MMVQ_IL_SM80"), strata::qwen_defaults_026())) cc[dev] = 81;   // =0 or STRATA_DEFAULTS=026
         if (cc[dev] == 72) cc[dev] = 70;   // Jetson Xavier (sm_72) uses the Volta (sm_70) interleaved tables

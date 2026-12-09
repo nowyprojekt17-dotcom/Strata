@@ -141,6 +141,19 @@ const Case CASES[] = {
     {"Q3_K 2560x640", 11, 2560, 640, 256, 110, {108, -1}},
     {"Q3_K 2560x512", 11, 2560, 512, 256, 110, {108, -1}},
     {"Q3_K 2560x2051 odd", 11, 2560, 2051, 256, 110, {108, -1}},
+    // Qwen4-35B-A3B (hidden 2048): GDN qkv / QSA q 8192, GDN gate 4096, ssm_out / attn_output 2048, the Q6_K head.
+    // MMVQ_IL_ONLY="q4 " measures only these (the RTX 3090's tables).
+    {"q4 IQ4_XS 2048x8192", 23, 2048, 8192, 256, 136, {0, -1}},
+    {"q4 IQ4_XS 2048x4096", 23, 2048, 4096, 256, 136, {0, -1}},
+    {"q4 IQ4_XS 4096x2048", 23, 4096, 2048, 256, 136, {0, -1}},
+    {"q4 Q4_K 2048x8192", 12, 2048, 8192, 256, 144, {0, 2}},
+    {"q4 Q4_K 2048x4096", 12, 2048, 4096, 256, 144, {0, 2}},
+    {"q4 Q4_K 4096x2048", 12, 4096, 2048, 256, 144, {0, 2}},
+    {"q4 Q5_K 2048x8192", 13, 2048, 8192, 256, 176, {0, 2}},
+    {"q4 Q5_K 2048x4096", 13, 2048, 4096, 256, 176, {0, 2}},
+    {"q4 Q5_K 4096x2048", 13, 4096, 2048, 256, 176, {0, 2}},
+    {"q4 Q6_K 4096x2048", 14, 4096, 2048, 256, 210, {208, -1}},
+    {"q4 Q6_K head 2048x248320", 14, 2048, 248320, 256, 210, {208, -1}},
 };
 
 uint16_t sane_half(std::mt19937& rng) {
@@ -428,6 +441,14 @@ int check_tables() {
     if (native_mmvq_il_rows_for(70, 14, 2, 2560) != 1 || native_mmvq_il_rows_for(86, 14, 2, 2560) != 0) {
         ++bad;
         std::printf("FAIL table: the sm_70 table is not the V100's\n");
+    }
+    // The RTX 3090 key 861 has its own tables at 1, 2-4 and 5-8 columns (the Q6_K head 2 rows a warp at 1, 2 and 6 columns);
+    // the A4000's 86 keeps its own (head at 3 columns 2 rows a warp) and still has no 5-8 column table
+    if (native_mmvq_il_rows_for(861, 14, 1, 248320) != 2 || native_mmvq_il_rows_for(861, 14, 2, 248320) != 2 ||
+        native_mmvq_il_rows_for(861, 14, 6, 248320) != 2 || native_mmvq_il_rows_for(861, 11, 3, 2560) != 0 ||
+        native_mmvq_il_rows_for(86, 14, 3, 248320) != 2 || native_mmvq_il_rows_for(86, 14, 6, 248320) != 0) {
+        ++bad;
+        std::printf("FAIL table: the 861 (RTX 3090) / 86 (A4000) tables\n");
     }
     // Pascal has its own table too (the P100's): Q6_K, 3 columns, 12288 rows -> 4 rows a warp; sm_75 still has none (the shared one)
     if (native_mmvq_il_rows_for(60, 14, 3, 12288) != 4 || native_mmvq_il_rows_for(60, 23, 2, 512) != 0) {
