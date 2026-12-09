@@ -615,27 +615,44 @@ double PleTable::warm_file_cache() {
     const auto t0 = std::chrono::steady_clock::now();
     const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) 4095;
     const uint64_t len = (uint64_t) ((uintptr_t) impl_->data - a0) + table_bytes();
-    constexpr uint64_t kChunk = 64ull << 20;   // large sequential requests, four in flight
+    constexpr uint64_t kChunk = 16ull << 20;   // 16 MiB sequential requests, four in flight (caps active WS at 64 MiB)
+    auto warm_chunk = [&](uint64_t off, uint64_t n) {
+#if defined(_WIN32)
+        // PrefetchVirtualMemory leaves already-cached standby pages at their old position, behind freshly trimmed
+        // expert pages. Touching one byte per page faults them into the working set (newest), and VirtualUnlock
+        // moves them to the standby tail AFTER the expert pages so Windows repurposes the expert pages instead.
+        WIN32_MEMORY_RANGE_ENTRY r;
+        r.VirtualAddress = (PVOID) (a0 + off);
+        r.NumberOfBytes = (SIZE_T) n;
+        (void) PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0);
+        volatile uint8_t sink = 0;
+        for (uint64_t p = 0; p < n; p += 4096)
+            sink = sink + *(const volatile uint8_t*) (a0 + off + p);
+        (void) sink;
+        (void) VirtualUnlock((LPVOID) (a0 + off), (SIZE_T) n);
+#else
+        (void) madvise((void*) (a0 + off), (size_t) n, MADV_WILLNEED);
+#endif
+    };
     std::atomic<uint64_t> next{0};
     auto work = [&] {
-        for (uint64_t off = next.fetch_add(kChunk); off < len; off = next.fetch_add(kChunk)) {
-            const uint64_t n = std::min(kChunk, len - off);
-#if defined(_WIN32)
-            // Prefetched pages go to the standby list, not the working set: they count as available RAM and other
-            // programs can take them back; a row the token path then touches is a soft fault.
-            WIN32_MEMORY_RANGE_ENTRY r;
-            r.VirtualAddress = (PVOID) (a0 + off);
-            r.NumberOfBytes = (SIZE_T) n;
-            (void) PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0);
-#else
-            (void) madvise((void*) (a0 + off), (size_t) n, MADV_WILLNEED);
-#endif
-        }
+        for (uint64_t off = next.fetch_add(kChunk); off < len; off = next.fetch_add(kChunk))
+            warm_chunk(off, std::min(kChunk, len - off));
     };
     std::vector<std::thread> helpers;
     for (int i = 0; i < 3; ++i) helpers.emplace_back(work);
     work();
     for (auto& t : helpers) t.join();
+#if defined(_WIN32)
+    // If Windows trimmed the earliest chunks at peak working-set pressure and then released free RAM, top up the head.
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    if (GlobalMemoryStatusEx(&ms) && ms.ullAvailPhys > len + (512ull << 20)) {
+        const uint64_t head_end = std::min<uint64_t>(len, 512ull << 20);
+        for (uint64_t off = 0; off < head_end; off += kChunk)
+            warm_chunk(off, std::min(kChunk, head_end - off));
+    }
+#endif
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 const char* PleTable::format() const { return impl_->fmt->name; }

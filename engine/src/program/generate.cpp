@@ -11410,11 +11410,9 @@ int main(int argc, char** argv) {
 
     mem_mark("the expert cache and the graphs");
     if (o.ple_io == "cache" && ple_table.is_open()) {   // after the experts are loaded, so their reads do not evict the table
-#if defined(_WIN32)
-        // as in #467: the expert fill touched the mapped experts (11 GiB for Qwen4) and Windows keeps those file pages in
-        // this process's working set; trimmed, they go to the standby list first, so the table's pages evict them, not each other
-        (void) SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T) -1, (SIZE_T) -1);
-#endif
+        // the expert fill touched the mapped experts (11 GiB for Qwen4): only those views go to the standby list, the
+        // process keeps its own pages (a whole-process trim made some later runs draft at 11 ms a round)
+        src.trim_mapped_views();
         const double s = ple_table.warm_file_cache();
         std::fprintf(stderr, "strata generate: PLE table (%.1f GiB) asked into the file cache in %.1f s (--ple-io cache, not locked)\n",
                      (double) ple_table.table_bytes() / (1ull << 30), s);

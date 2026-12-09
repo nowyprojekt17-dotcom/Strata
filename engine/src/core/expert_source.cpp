@@ -3017,6 +3017,22 @@ uint64_t FileExpertSource::drop_cached_pages(const std::function<bool(int64_t, i
 #endif
 }
 
+void FileExpertSource::trim_mapped_views() {
+#if defined(_WIN32)
+    // VirtualUnlock on unlocked mapped views moves them from the working set to the standby list
+    // without trimming private heap/stack/CUDA/WDDM pages.
+    if (maps_.empty()) {
+        if (base_ != nullptr && mapped_bytes_ > 0 && !unmapped_)
+            (void) VirtualUnlock((LPVOID) base_, (SIZE_T) mapped_bytes_);
+        return;
+    }
+    for (const Map& m : maps_) {
+        if (!m.closed && m.base != nullptr && m.bytes > 0)
+            (void) VirtualUnlock((LPVOID) m.base, (SIZE_T) m.bytes);
+    }
+#endif
+}
+
 bool FileExpertSource::drop_mapping_verified(std::string& why) {
 #if defined(_WIN32)
     if (direct_.empty()) { why = "the reads are not unbuffered"; return false; }
@@ -4763,10 +4779,8 @@ bool FileExpertSource::pin_cache_complement(
     }
 #if defined(_WIN32)
     // The mapped pages this process touched (the GPU cache's fill and this copy) leave its working set for the
-    // standby list: VirtualUnlock on pages that are not locked does exactly that (it then reports ERROR_NOT_LOCKED).
-    // Not with the view closed (begin_startup_unbuffered): its range may hold other memory by now.
-    if (maps_.empty() && !unmapped_) (void) VirtualUnlock((LPVOID) base_, (SIZE_T) mapped_bytes_);
-    for (const Map& m : maps_) if (!m.closed) (void) VirtualUnlock((LPVOID) m.base, (SIZE_T) m.bytes);
+    // standby list: not with the view closed (begin_startup_unbuffered), whose range may hold other memory by now.
+    trim_mapped_views();
 #endif
     if (std::getenv("STRATA_VERIFY_COMPLEMENT") != nullptr && host != nullptr && bytes > 0) {
         // tests: the copy's checksum (FNV-1a of each 1 GiB piece on its own thread, then of those), any reader
