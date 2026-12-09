@@ -195,6 +195,9 @@ void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32
         // row count x row bytes in both modes, and 0 once the table is closed.
         CHECK(t.table_bytes() == (uint64_t) rows * f.row_bytes, "%s: %s: table_bytes %llu, not %u x %u", f.name, name,
               (unsigned long long) t.table_bytes(), rows, f.row_bytes);
+        // --ple-io cache: a hint that never changes a value (every row check below runs after it); Direct mode keeps no mapping to warm
+        const double warm_s = t.warm_file_cache();
+        CHECK(mode == k::PleIo::Mmap ? warm_s >= 0.0 : warm_s == 0.0, "%s: %s: warm_file_cache returned %.3f", f.name, name, warm_s);
         std::vector<uint8_t> raw(f.row_bytes);
         float got[k::PLE_HEAD_DIM], ref[k::PLE_HEAD_DIM];
         for (uint32_t r : want) {

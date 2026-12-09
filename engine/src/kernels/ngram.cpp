@@ -23,6 +23,7 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -607,6 +608,35 @@ bool PleTable::unlock() {
     strata::platform::unlock_resident((void*) impl_->data, impl_->n_rows * (uint64_t) impl_->rb);
     impl_->locked = false;
     return true;
+}
+double PleTable::warm_file_cache() {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    if (impl_->data == nullptr || impl_->locked) return 0.0;
+    const auto t0 = std::chrono::steady_clock::now();
+    const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) 4095;
+    const uint64_t len = (uint64_t) ((uintptr_t) impl_->data - a0) + table_bytes();
+    constexpr uint64_t kChunk = 64ull << 20;   // large sequential requests, four in flight
+    std::atomic<uint64_t> next{0};
+    auto work = [&] {
+        for (uint64_t off = next.fetch_add(kChunk); off < len; off = next.fetch_add(kChunk)) {
+            const uint64_t n = std::min(kChunk, len - off);
+#if defined(_WIN32)
+            // Prefetched pages go to the standby list, not the working set: they count as available RAM and other
+            // programs can take them back; a row the token path then touches is a soft fault.
+            WIN32_MEMORY_RANGE_ENTRY r;
+            r.VirtualAddress = (PVOID) (a0 + off);
+            r.NumberOfBytes = (SIZE_T) n;
+            (void) PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0);
+#else
+            (void) madvise((void*) (a0 + off), (size_t) n, MADV_WILLNEED);
+#endif
+        }
+    };
+    std::vector<std::thread> helpers;
+    for (int i = 0; i < 3; ++i) helpers.emplace_back(work);
+    work();
+    for (auto& t : helpers) t.join();
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 const char* PleTable::format() const { return impl_->fmt->name; }
 PleIo PleTable::mode() const { return impl_->mode; }

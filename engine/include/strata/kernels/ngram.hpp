@@ -226,6 +226,11 @@ public:
     /// available.  False when the table was not locked.  Used by the residency policy when the table's lock would leave the
     /// conversation cache no room (#4518).
     bool unlock();
+    /// `--ple-io cache` (Mmap mode, not locked): ask the OS to read the whole table into its file cache once, so the
+    /// token path's rows are soft faults instead of drive reads while the PC has RAM to spare.  Nothing is locked:
+    /// under memory pressure other programs take the pages back and those rows come from the drive again.
+    /// Returns the seconds the requests took; 0 when there is nothing to do (Direct mode, or locked).
+    double warm_file_cache();
     uint64_t rows() const;
     /// Bytes of the whole table (rows x row bytes) while open; 0 when closed.  The residency policy in
     /// generate.cpp sizes the table with this before it decides to keep it in RAM.
